@@ -64,6 +64,11 @@ CSV BEFORE it is eligible for upload. A bookmark is the number of data rows
 (excluding the header) committed to PostgreSQL. It advances after commit via
 temporary-file replacement; CSVs remain local backups. Backlog inserts use
 batches; healthy operation sends each second as soon as possible.
+Brief Windows file-sharing errors during replacement are retried locally.
+After a confirmed database commit, retry only the bookmark/rename if it fails;
+do not repeat that INSERT while this process is running. Local file failures
+are reported separately from database outages. Only local failures persisting
+for 30 seconds generate a Telegram alert; acquisition and display continue.
 
 Raw writing uses chunks (1,000 readings or five seconds), independent of the
 averages. Actual file size is checked after each write; closing metadata and
@@ -125,6 +130,8 @@ ROOT_FLUSH_SECONDS = 5.0
 DB_RETRY_SECONDS = 5.0
 DB_BATCH_ROWS = 1000
 DB_SHUTDOWN_SECONDS = 5.0
+FILE_REPLACE_ATTEMPTS = 6
+LOCAL_FILE_ALERT_SECONDS = 30.0
 HISTORY_SECONDS = 120.0
 MAX_PENDING_READINGS = 30000
 CSV_FIELDS = ("time", "voltage_V", "current_mA")
@@ -148,7 +155,16 @@ def atomic_text(path, text):
         stream.write(text)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    for attempt in range(FILE_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as error:
+            # Another Windows process may briefly hold a handle without
+            # delete sharing. Keep both files intact and retry the replace.
+            if getattr(error, "winerror", None) not in {5, 32, 33} or attempt == FILE_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(.05 * 2 ** attempt)
 
 
 def validate_run_name(value):
@@ -380,6 +396,8 @@ class DatabaseWorker:
         self.connection = None
         self.offsets = {}  # Byte offsets avoid rereading a growing CSV from row 1.
         self.shutdown_deadline = None
+        self.pending_average = None  # Confirmed commit awaiting its local bookmark.
+        self.pending_root = None  # Confirmed registration awaiting its rename.
 
     @staticmethod
     def connect():
@@ -400,6 +418,8 @@ class DatabaseWorker:
         self.connection = None
 
     def upload_averages(self):
+        if self.pending_average is not None:
+            return self.save_average_progress()
         with self.session.lock:
             days = [(day, dict(info)) for day, info in self.session.csv_days.items()
                     if info["available"] > info["uploaded"]]
@@ -438,37 +458,52 @@ class DatabaseWorker:
             cursor.execute("INSERT INTO evo (time, channels) VALUES " + placeholders, parameters)
         self.connection.commit()
         uploaded = info["uploaded"] + len(rows)
+        # Retain the successful commit BEFORE touching the filesystem. A
+        # failed bookmark replacement must not cause this batch to be resent.
+        self.pending_average = (day, path, uploaded, end_offset, len(rows))
+        return self.save_average_progress()
+
+    def save_average_progress(self):
+        day, path, uploaded, end_offset, count = self.pending_average
         atomic_text(path.with_suffix(".bookmark"), f"{uploaded}\n")
         self.offsets[day] = end_offset
         with self.session.lock:
             self.session.csv_days[day]["uploaded"] = uploaded
-            self.session.stats["averages_uploaded"] += len(rows)
+            self.session.stats["averages_uploaded"] += count
+        self.pending_average = None
         return True
 
     def register_root(self):
-        with self.session.lock:
-            pending = self.session.pending_roots[0] if self.session.pending_roots else None
+        pending = self.pending_root
+        if pending is None:
+            with self.session.lock:
+                pending = self.session.pending_roots[0] if self.session.pending_roots else None
         if pending is None:
             return False
         path, end_time = pending
         final = path.with_suffix(".root2")
         relative_dir = f"evo/DAQ/{self.session.args.run_name}/RAW"
-        with self.connection.cursor() as cursor:
-            cursor.execute("INSERT INTO root_files (time, computer, daq_folder, dir, file, device) "
-                           "VALUES (%s, %s, %s, %s, %s, %s)",
-                           (end_time, self.session.computer, self.session.args.run_name,
-                            relative_dir, final.name, DEVICE))
-        self.connection.commit()
-        # Deliberately no commit/rename reconciliation in this first version.
+        if self.pending_root is None:
+            with self.connection.cursor() as cursor:
+                cursor.execute("INSERT INTO root_files (time, computer, daq_folder, dir, file, device) "
+                               "VALUES (%s, %s, %s, %s, %s, %s)",
+                               (end_time, self.session.computer, self.session.args.run_name,
+                                relative_dir, final.name, DEVICE))
+            self.connection.commit()
+            self.pending_root = pending
+        # The cache covers retries in this process, not recovery after a crash.
         path.rename(final)
         with self.session.lock:
             self.session.pending_roots.popleft()
             self.session.stats["pending_root_files"] = len(self.session.pending_roots)
+        self.pending_root = None
         self.session.log.info("Registered ROOT file and renamed to %s", final.name)
         return True
 
     def run(self):
         offline = False
+        local_error_since = None
+        local_alerted = False
         try:
             while True:
                 if self.session.recording_done.is_set():
@@ -485,24 +520,52 @@ class DatabaseWorker:
                         self.connection = self.connect_factory()
                     self.upload_averages()
                     self.register_root()
+                    if local_error_since is not None:
+                        self.session.log.info("Local upload progress update completed; processing pending work")
+                        if local_alerted:
+                            self.session.alert("database-files-recovered", "evo local upload progress update completed")
+                        local_error_since = None
+                        local_alerted = False
                     if offline:
                         self.session.log.info("Database connection restored; processing pending work")
                         self.session.alert("database-recovered", "evo database connection restored")
                     offline = False
                     self.session.set_status(database_state="connected")
                 except Exception as error:
-                    self.close_connection()
-                    self.session.set_status(database_state="offline")
-                    if not offline:
-                        self.session.log.warning("Database work pending: %s. Acquisition continues; retrying every %.0fs.",
-                                                 error, DB_RETRY_SECONDS)
-                    self.session.alert("database", f"evo database work is pending: {error}")
-                    offline = True
-                    # On shutdown leave pending files for explicit postprocessing.
+                    local_error = isinstance(error, OSError) and not isinstance(error, (ConnectionError, TimeoutError))
+                    if local_error:
+                        self.session.set_status(database_state="connected (local file update pending)"
+                                                if self.connection is not None else "local file access error")
+                        if local_error_since is None:
+                            local_error_since = time.monotonic()
+                            self.session.log.warning(
+                                "Local upload progress update pending: %s. Acquisition continues; retrying local work "
+                                "every %.0fs without resending confirmed commits.", error, DB_RETRY_SECONDS)
+                        if time.monotonic() - local_error_since >= LOCAL_FILE_ALERT_SECONDS:
+                            self.session.alert("database-files", f"evo local upload progress update is pending: {error}")
+                            local_alerted = True
+                    else:
+                        self.close_connection()
+                        self.session.set_status(database_state="offline")
+                        if not offline:
+                            self.session.log.warning("Database work pending: %s. Acquisition continues; retrying every %.0fs.",
+                                                     error, DB_RETRY_SECONDS)
+                        self.session.alert("database", f"evo database work is pending: {error}")
+                        offline = True
+                    # Unsubmitted work can wait for postprocessing. Give a
+                    # confirmed commit its shutdown grace to save local progress.
                     if self.session.recording_done.wait(DB_RETRY_SECONDS):
-                        break
+                        if self.pending_average is None and self.pending_root is None:
+                            break
+                        time.sleep(.1)
         finally:
             self.close_connection()
+            if self.pending_average is not None or self.pending_root is not None:
+                message = ("Database accepted data, but a local bookmark/rename is still pending. "
+                           "Review this run's upload progress before postprocessing to avoid replaying accepted data.")
+                self.session.log.error(message)
+                self.session.set_status(error=message)
+                self.session.alert("database-files", "evo " + message)
 
 
 def reduce_points(points, start, end, buckets=300):

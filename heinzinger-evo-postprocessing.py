@@ -23,6 +23,9 @@ Advance the existing bookmark only after commit, using a temporary file and
 os.replace as in acquisition. Missing/invalid bookmarks are errors; never
 assume zero and replay data whose upload status is unknown. An unfinished
 final CSV line is reported and left untouched.
+Brief Windows sharing errors during replacement are retried locally. After
+a confirmed commit, retry only the local bookmark/rename until it succeeds or
+the user stops the script; do not repeat the database INSERT for that work.
 
 Register completed .root files in root_files(time, computer, daq_folder, dir,
 file, device), using their filename's end time and run.json's original computer,
@@ -56,11 +59,13 @@ import re
 import signal
 import sys
 import threading
+import time
 
 
 CSV_FIELDS = ("time", "voltage_V", "current_mA")
 DB_BATCH_ROWS = 1000
 DB_RETRY_SECONDS = 5.0
+FILE_REPLACE_ATTEMPTS = 6
 LOG = logging.getLogger("evo-postprocessing")
 
 
@@ -70,7 +75,14 @@ def atomic_text(path, text):
         stream.write(text)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    for attempt in range(FILE_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in {5, 32, 33} or attempt == FILE_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(.05 * 2 ** attempt)
 
 
 def load_database_config():
@@ -222,6 +234,19 @@ class Database:
         return False
 
 
+def complete_local_update(action, stop, description):
+    """The INSERT already committed: retry only its bookmark or file rename."""
+    while True:
+        try:
+            action()
+            return
+        except OSError as error:
+            LOG.warning("%s failed after a successful database commit: %s. Retrying the local update only.",
+                        description, error)
+            if stop.wait(DB_RETRY_SECONDS):
+                raise OSError(f"Database commit succeeded but {description} remains pending: {error}") from error
+
+
 def process_run(info, csv_jobs, root_jobs, database, stop):
     rows_uploaded = roots_registered = 0
     for job in csv_jobs:
@@ -239,7 +264,9 @@ def process_run(info, csv_jobs, root_jobs, database, stop):
                 if not database.execute("INSERT INTO evo (time, channels) VALUES " + placeholders, parameters):
                     break
                 uploaded = job["uploaded"] + len(batch)
-                atomic_text(job["path"].with_suffix(".bookmark"), f"{uploaded}\n")
+                bookmark = job["path"].with_suffix(".bookmark")
+                complete_local_update(lambda: atomic_text(bookmark, f"{uploaded}\n"), stop,
+                                      f"Bookmark update for {bookmark.name}")
                 job["uploaded"] = uploaded
                 rows_uploaded += len(batch)
                 LOG.info("%s: uploaded %s rows; bookmark %s/%s", job["path"].name, len(batch), uploaded, job["total"])
@@ -258,7 +285,7 @@ def process_run(info, csv_jobs, root_jobs, database, stop):
         if not database.execute(query, parameters):
             break
         # Preserve acquisition's ordering: commit first, then enable upload.
-        path.rename(final)
+        complete_local_update(lambda: path.rename(final), stop, f"ROOT rename for {path.name}")
         roots_registered += 1
         LOG.info("Registered ROOT file and renamed to %s", final.name)
     return rows_uploaded, roots_registered
