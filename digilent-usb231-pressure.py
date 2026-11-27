@@ -8,7 +8,9 @@ import csv
 import argparse
 import numpy as np
 import logging
-from collections import namedtuple
+from pathlib import Path
+from threading import Event, Lock, Thread
+import time
 import sys
 import os
 
@@ -28,37 +30,184 @@ logging.basicConfig(
     ]
 )
 
-def init_db():
-    from ida_db import pglogger
-    import psql_credentials as creds_cloud
-    try:
-        db_cloud = pglogger(creds_cloud)
-        logging.info("Database connection initialized.")
-        return db_cloud
-    except Exception as e:
-        logging.error(f"Failed to initialize database connection: {e}")
-        return None
+DB_RETRY_SECONDS = 5
+DB_BATCH_ROWS = 1000
+DB_SHUTDOWN_SECONDS = 5
 
-def reconnect_db():
-    logging.warning("Attempting to reconnect to the database...")
-    try:
-        return init_db()
-    except Exception as e:
-        logging.error(f"Reconnection failed: {e}")
-        return None
 
-def setup_csv(channels):
-    CsvHandle = namedtuple('CsvHandle', ['writer', 'file'])
-    start_time = datetime.now()
-    timestamp = start_time.strftime("%Y%m%d_%H%M%S")
-    filename = f"{timestamp}.csv"
-    csv_file = open(filename, 'w', newline='')
-    csv_writer = csv.writer(csv_file)
-    csv_writer.writerow(["Timestamp"] + [f"Voltage_Ch{i}" for i in channels] +
-                         [f"Current_Ch{i} (mA)" for i in channels] +
-                         [f"Pressure_Ch{i} (bar)" for i in channels])
-    logging.info(f"CSV logging started. File: {filename}")
-    return CsvHandle(writer=csv_writer, file=csv_file)
+class CsvLogger:
+    """Save daily CSVs and upload this session's rows with one bookmark per file."""
+
+    def __init__(self, table, header, directory=".", prefix=""):
+        import psycopg2
+        import psql_credentials as creds
+
+        self.driver = psycopg2
+        self.connection_options = dict(
+            host=creds.PGHOST, port=creds.PGPORT, dbname=creds.PGDATABASE,
+            user=creds.PGUSER, password=creds.PGPASSWORD,
+            connect_timeout=3, options="-c statement_timeout=5000",
+            keepalives=1, keepalives_idle=5, keepalives_interval=2, keepalives_count=2,
+        )
+        self.table = table
+        self.header = header
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.stem = prefix + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self.file = self.writer = self.day = None
+        self.days = {}
+        self.lock = Lock()
+        self.wake = Event()
+        self.finished = Event()
+        self.shutdown_at = float("inf")
+        self.worker = Thread(target=self.upload, name="csv-uploader", daemon=True)
+        self.worker.start()
+
+    @staticmethod
+    def save_bookmark(path, uploaded):
+        bookmark = path.with_suffix(".bookmark")
+        temporary = path.with_suffix(".bookmark.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(f"{uploaded}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, bookmark)
+
+    def open_day(self, day):
+        if self.file is not None:
+            self.file.close()
+        self.file = self.writer = self.day = None
+        path = self.directory / f"{self.stem}_{day}.csv"
+        if day in self.days:
+            stream = path.open("a", newline="", encoding="utf-8")
+            writer = csv.writer(stream)
+        else:
+            stream = path.open("x", newline="", encoding="utf-8")
+            writer = csv.writer(stream)
+            try:
+                writer.writerow(self.header)
+                stream.flush()
+                os.fsync(stream.fileno())
+                offset = os.fstat(stream.fileno()).st_size
+                self.save_bookmark(path, 0)
+            except OSError:
+                stream.close()
+                # The new file has only a header and is still private to this writer.
+                path.unlink()
+                raise
+            with self.lock:
+                self.days[day] = dict(path=path, saved=0, uploaded=0, offset=offset)
+            logging.info("CSV logging started. File: %s", path)
+        self.file, self.writer, self.day = stream, writer, day
+
+    def append(self, timestamp, fields):
+        day = timestamp[:10]  # The date of the measurement on the local clock.
+        if day != self.day:
+            self.open_day(day)
+        position = self.file.tell()
+        try:
+            self.writer.writerow([timestamp] + list(fields))
+            self.file.flush()
+            os.fsync(self.file.fileno())
+        except OSError:
+            self.file.seek(position)
+            self.file.truncate()
+            raise
+        with self.lock:
+            self.days[day]["saved"] += 1
+        self.wake.set()
+
+    def read_batch(self, info):
+        rows = []
+        with info["path"].open("rb") as stream:
+            stream.seek(info["offset"])
+            for _ in range(min(DB_BATCH_ROWS, info["saved"] - info["uploaded"])):
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    raise ValueError(f"Incomplete CSV row in {info['path']}")
+                timestamp, *fields = next(csv.reader([line.decode("utf-8")]))
+                channels = "{" + ",".join(field or "NaN" for field in fields) + "}"
+                rows.append((timestamp, channels))
+            return rows, stream.tell()
+
+    def upload(self):
+        from psycopg2 import sql
+        from psycopg2.extras import execute_values
+
+        connection = committed = last_error = None
+        try:
+            while time.monotonic() < self.shutdown_at:
+                self.wake.clear()
+                if committed is None:
+                    with self.lock:
+                        pending = next(((day, dict(info)) for day, info in self.days.items()
+                                        if info["saved"] > info["uploaded"]), None)
+                    if pending is None:
+                        if self.finished.is_set():
+                            break
+                        self.wake.wait()
+                        continue
+                try:
+                    if committed is None:
+                        day, info = pending
+                        rows, offset = self.read_batch(info)
+                        if connection is None:
+                            connection = self.driver.connect(**self.connection_options)
+                            with connection.cursor() as cursor:
+                                cursor.execute("SELECT parse_ident(%s)", (self.table,))
+                                parts, = cursor.fetchone()
+                            table = sql.Identifier(*parts).as_string(connection).replace("%", "%%")
+                            insert = f"INSERT INTO {table} (time, channels) VALUES %s"
+                        with connection.cursor() as cursor:
+                            execute_values(cursor, insert, rows, page_size=DB_BATCH_ROWS)
+                        connection.commit()
+                        committed = (day, info["path"], info["uploaded"] + len(rows), offset, len(rows))
+
+                    # Once committed, a failed bookmark write only retries the bookmark.
+                    day, path, uploaded, offset, count = committed
+                    self.save_bookmark(path, uploaded)
+                    with self.lock:
+                        self.days[day].update(uploaded=uploaded, offset=offset)
+                    committed = None
+                    if count > 1 or last_error:
+                        logging.info("Database upload: %s rows from %s, bookmark now %s", count, path.name, uploaded)
+                    last_error = None
+                except (self.driver.Error, OSError, ValueError, csv.Error) as error:
+                    if isinstance(error, self.driver.Error):
+                        if connection is not None:
+                            connection.close()
+                            connection = None
+                        source = "Database upload"
+                    else:
+                        source = "CSV upload progress"
+                    if source != last_error:
+                        logging.warning("%s pending: %s. Keeping rows on disk and retrying in %ss.",
+                                        source, error, DB_RETRY_SECONDS)
+                    last_error = source
+                    if self.finished.wait(DB_RETRY_SECONDS):
+                        if committed is None:
+                            break
+                        time.sleep(.1)
+        finally:
+            if connection is not None:
+                connection.close()
+            if committed is not None:
+                logging.warning("A database commit succeeded and its CSV bookmark still needs saving.")
+
+    def close(self):
+        self.shutdown_at = time.monotonic() + DB_SHUTDOWN_SECONDS
+        self.finished.set()
+        self.wake.set()
+        try:
+            if self.file is not None:
+                self.file.close()
+        finally:
+            self.worker.join(DB_SHUTDOWN_SECONDS)
+        with self.lock:
+            pending = sum(info["saved"] - info["uploaded"] for info in self.days.values())
+        if pending:
+            logging.info("%s rows are still pending in this session's CSV files.", pending)
+
 
 def start_acquisition(board_num, low_chan, high_chan, total_count, scan_rate, ai_range, memhandle):
     scan_options = ScanOptions.BACKGROUND | ScanOptions.SCALEDATA | ScanOptions.CONTINUOUS
@@ -68,7 +217,7 @@ def start_acquisition(board_num, low_chan, high_chan, total_count, scan_rate, ai
 def stop_and_cleanup(board_num):
     ul.stop_background(board_num, FunctionType.AIFUNCTION)
 
-def read_and_display_data(board_num, num_channels, csv_handle, db_cloud, table_name,
+def read_and_display_data(board_num, num_channels, csv_log,
                           resistor_value, pressure_lowest, pressure_highest,
                           memhandle, total_count, scan_rate, aggregation_seconds):
 
@@ -112,20 +261,7 @@ def read_and_display_data(board_num, num_channels, csv_handle, db_cloud, table_n
                 print(f"  Channel {i+1}: Voltage={voltage:.2f} V, Current={current:.2f} mA, Pressure={pressure:.2f} bar")
 
 
-            csv_handle.writer.writerow([timestamp] + aggregated_values.tolist() + currents + pressures)
-            csv_handle.file.flush()
-
-            if db_cloud:
-                try:
-                    combined = np.array(aggregated_values.tolist() + currents + pressures)
-                    success = db_cloud.log(table=table_name, channels=combined)
-                    if not success:
-                        logging.warning(f"Failed to log data to table '{table_name}'.")
-                        db_cloud = reconnect_db()
-                except Exception as e:
-                    logging.error(f"Database logging failed: {e}")
-            else:
-                db_cloud = reconnect_db()
+            csv_log.append(timestamp, aggregated_values.tolist() + currents + pressures)
 
             prev_count += required_samples  # track how much data we've used
 
@@ -163,8 +299,10 @@ def main():
     daq_dev_info = DaqDeviceInfo(board_num)
     ai_range = daq_dev_info.get_ai_info().supported_ranges[0]
 
-    csv_handle = setup_csv(channels)
-    db_cloud = init_db()
+    fields = (["Timestamp"] + [f"Voltage_Ch{i}" for i in channels]
+              + [f"Current_Ch{i} (mA)" for i in channels]
+              + [f"Pressure_Ch{i} (bar)" for i in channels])
+    csv_log = CsvLogger(table_name, fields)
 
     try:
         daq_dev_info = DaqDeviceInfo(board_num)
@@ -180,15 +318,14 @@ def main():
         start_acquisition(board_num, low_chan, high_chan, total_count, scan_rate, ai_range, memhandle)
         logging.info("DAQ acquisition started. Press Ctrl-C to stop.")
 
-        read_and_display_data(board_num, num_channels, csv_handle, db_cloud, table_name,resistor_value, pressure_lowest, pressure_highest,memhandle, total_count, scan_rate, aggregation_seconds)
+        read_and_display_data(board_num, num_channels, csv_log, resistor_value, pressure_lowest,
+                              pressure_highest, memhandle, total_count, scan_rate, aggregation_seconds)
 
 
     except Exception as e:
         logging.error(f"Error: {e}")
     finally:
-        csv_handle.file.close()
-        if db_cloud:
-            db_cloud.close()
+        csv_log.close()
         logging.info("DAQ acquisition stopped. Resources cleaned up.")
 
 if __name__ == '__main__':
