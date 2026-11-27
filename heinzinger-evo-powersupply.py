@@ -64,6 +64,7 @@ CSV BEFORE it is eligible for upload. A bookmark is the number of data rows
 (excluding the header) committed to PostgreSQL. It advances after commit via
 temporary-file replacement; CSVs remain local backups. Backlog inserts use
 batches; healthy operation sends each second as soon as possible.
+Catch-up messages report how many rows were uploaded and how many remain.
 Brief Windows file-sharing errors during replacement are retried locally.
 After a confirmed database commit, retry only the bookmark/rename if it fails;
 do not repeat that INSERT while this process is running. Local file failures
@@ -470,7 +471,10 @@ class DatabaseWorker:
         with self.session.lock:
             self.session.csv_days[day]["uploaded"] = uploaded
             self.session.stats["averages_uploaded"] += count
+            remaining = self.session.stats["averages_saved"] - self.session.stats["averages_uploaded"]
         self.pending_average = None
+        if count > 1:
+            self.session.log.info("Database catch-up: uploaded %s queued one-second rows; %s still pending", count, remaining)
         return True
 
     def register_root(self):
