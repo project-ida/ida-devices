@@ -9,9 +9,11 @@ Examples
     python heinzinger-evo-powersupply.py --run-name gui-check --demo --gui
 
 With no arguments, interactive setup asks for the required run name, EVO host
-(Enter uses 192.168.0.100), and GUI choice (yes/no; Enter means no). Supplying
-any command-line arguments uses the usual argument validation without prompts.
-Use --help to see all available command-line options.
+(Enter uses 192.168.0.100), and GUI choice (yes/no; Enter means no). Use --help
+to see all command-line options.
+
+To continue a run, stop acquisition with Ctrl+C and wait for saving to finish.
+Restart EVO with the same run name and confirm when prompted.
 
 Optional arguments: --evo-port (6000), --evo-serial (464222713), --qps (250
 TOTAL queries/s, alternating voltage/current), --root-file-mb (10 decimal MB).
@@ -56,9 +58,8 @@ Files and timings
     ~/evo/DAQ/<run-name>/averages/YYYY-MM-DD.csv, YYYY-MM-DD.bookmark
     ~/evo/DAQ/<run-name>/RAW/<run-name>_000001.writing.root
 
-Run names are exact, portable folder names. An existing run folder is an error;
-there is no automatic suffix or resume. Each raw TTree (voltage or current)
-has its own string `time` (local YYYY-MM-DD HH:MM:SS.ffffff) and float64 value
+Each raw TTree (voltage or current) has its own string `time`
+(local YYYY-MM-DD HH:MM:SS.ffffff) and float64 value
 branch (`voltage` in V, `current` in signed mA). `time` is the PC request time,
 not an instrument ADC timestamp. Each quantity retains its separate request
 time, including microseconds. Only successful replies enter the trees.
@@ -91,12 +92,10 @@ eligible for the separate cloud uploader. root_files paths are relative to
 the computer's home folder, e.g. evo/DAQ/scan-1/RAW. Point the existing uploader
 at ~/evo, using the same COMPUTER_NAME; it already excludes *.root files.
 
-Only THIS run's pending CSV rows and closed ROOT files are retried. Earlier
-runs are untouched and await a future, separate postprocessing script. An
-interrupted .writing.root is not automatically recovered. There is no special
-reconciliation of commit/rename interruptions or server-side deduplication;
-an uncertain commit may be replayed. Demo runs are labelled synthetic, use
-evo_demo.py, and NEVER write to PostgreSQL, send alerts or promote .root2 files.
+Only the selected run's pending CSV rows and closed ROOT files are retried.
+Use heinzinger-evo-postprocessing.py to send pending data without starting
+acquisition. Unfinished .writing.root files are kept as they are. An uncertain
+database commit may be replayed. Demo runs use evo_demo.py and save locally.
 
 CPU/RAM/free-disk thresholds never stop acquisition. Actual storage failures
 are reported and retried; acquisition and the viewer continue. Memory queues
@@ -130,7 +129,7 @@ import numpy as np
 import uproot
 
 from libs.evo_device import (
-    CHANNELS, DEFAULT_PORT, DEFAULT_SERIAL, EvoDevice, InstrumentLease, Reading,
+    CHANNELS, DEFAULT_PORT, DEFAULT_SERIAL, EvoDevice, InstrumentLease, Reading, RunFolderLease,
 )
 
 
@@ -150,6 +149,7 @@ LOCAL_FILE_ALERT_SECONDS = 30.0
 HISTORY_SECONDS = 120.0
 MAX_PENDING_READINGS = 30000
 CSV_FIELDS = ("time", "voltage_V", "current_mA")
+UNSAVED_UPLOAD_PROGRESS = "Database accepted data, but a local bookmark/rename is still pending."
 
 
 def local_now():
@@ -193,12 +193,83 @@ def validate_run_name(value):
     return value
 
 
+def read_run_metadata(folder, args, computer):
+    info = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+    if (not isinstance(info, dict) or info.get("schema_version") != 2
+            or info.get("device") != DEVICE or info.get("table") != TABLE
+            or info.get("time_zone") != "computer local time" or not isinstance(info.get("created_time"), str)):
+        raise ValueError("Expected an EVO run saved in the current local-time format")
+    if info.get("run_name") != args.run_name or info.get("root_directory") != f"evo/DAQ/{args.run_name}/RAW":
+        raise ValueError("This run folder does not match the run name and RAW directory in run.json")
+    if info.get("synthetic") is not args.demo:
+        raise ValueError("Continue the run in its original mode (real acquisition or --demo)")
+    if not args.demo and (info.get("computer") != computer or info.get("evo_serial") != args.evo_serial):
+        raise ValueError("Use the original COMPUTER_NAME and EVO serial to continue this run")
+    for name in ("averages", "RAW"):
+        if not (folder / name).is_dir():
+            raise ValueError(f"Missing {name} folder in {folder}")
+    return info
+
+
+def read_average_header(stream, path):
+    header = stream.readline()
+    if not header.endswith(b"\n") or tuple(next(csv.reader([header.decode("utf-8")]), [])) != CSV_FIELDS:
+        raise ValueError(f"Unexpected averages CSV header in {path}")
+
+
+def saved_average_progress(folder):
+    """Restore the number of complete rows and the byte offset after each bookmark."""
+    days = {}
+    for path in sorted((folder / "averages").glob("*.csv")):
+        day = path.stem
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        bookmark = path.with_suffix(".bookmark")
+        try:
+            uploaded = int(bookmark.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Cannot read the upload bookmark {bookmark}: {error}") from None
+        with path.open("rb") as stream:
+            read_average_header(stream, path)
+            offset = stream.tell()
+            available = 0
+            for available, line in enumerate(stream, start=1):
+                if not line.endswith(b"\n"):
+                    raise ValueError(f"Incomplete final CSV row in {path}; review this file before continuing")
+                if available == uploaded:
+                    offset = stream.tell()
+        if not 0 <= uploaded <= available:
+            raise ValueError(f"Bookmark {bookmark} says {uploaded} rows, but {path.name} has {available} data rows")
+        days[day] = dict(path=path, available=available, uploaded=uploaded, offset=offset)
+    return days
+
+
+def saved_root_progress(folder, run_name):
+    prefix = re.escape(run_name) + "_"
+    writing_name = re.compile(prefix + r"(\d{6,})\.writing\.root")
+    closed_name = re.compile(prefix + r"\d{8}_\d{6}-(\d{8}_\d{6})_(\d{6,})\.root2?")
+    pending = []
+    last_part = unfinished = 0
+    for path in (folder / "RAW").iterdir():
+        if match := writing_name.fullmatch(path.name):
+            last_part = max(last_part, int(match[1]))
+            unfinished += 1
+        elif match := closed_name.fullmatch(path.name):
+            part = int(match[2])
+            last_part = max(last_part, part)
+            if path.suffix == ".root":
+                if path.with_suffix(".root2").exists():
+                    raise ValueError(f"Both .root and .root2 exist for {path.stem}; review these files before continuing")
+                pending.append((part, path, match[1]))
+    return last_part, deque((path, end) for _, path, end in sorted(pending)), unfinished
+
+
 class RootRecorder:
     """Owned exclusively by the recording thread, never by the DB worker."""
     def __init__(self, session):
         self.session = session
         self.file = self.path = None
-        self.part = 0
+        self.part = session.last_root_part
         self.first_us = self.last_us = None
         self.buffer = {name: [] for name in CHANNELS.values()}
         self.count = 0
@@ -218,7 +289,7 @@ class RootRecorder:
         if self.file is None:
             self.part += 1
             self.path = self.session.folder / "RAW" / f"{self.session.args.run_name}_{self.part:06d}.writing.root"
-            self.file = uproot.recreate(self.path, compression=uproot.ZLIB(1))
+            self.file = uproot.create(self.path, compression=uproot.ZLIB(1))
             for name in self.buffer:
                 self.file.mktree(name, {"time": "string", name: "float64"})
             self.first_us = self.last_us = None
@@ -314,7 +385,7 @@ class AveragesRecorder:
                     os.fsync(self.file.fileno())
                     atomic_text(path.with_suffix(".bookmark"), "0\n")
                     with self.session.lock:
-                        self.session.csv_days[day] = {"path": path, "available": 0, "uploaded": 0}
+                        self.session.csv_days[day] = dict(path=path, available=0, uploaded=0, offset=None)
                 self.day = day
             except Exception:
                 self.close()
@@ -409,7 +480,6 @@ class DatabaseWorker:
         self.session = session
         self.connect_factory = connect_factory or self.connect
         self.connection = None
-        self.offsets = {}  # Byte offsets avoid rereading a growing CSV from row 1.
         self.shutdown_deadline = None
         self.pending_average = None  # Confirmed commit awaiting its local bookmark.
         self.pending_root = None  # Confirmed registration awaiting its rename.
@@ -465,12 +535,10 @@ class DatabaseWorker:
         path = info["path"]
         rows = []
         with path.open("rb") as stream:
-            if day in self.offsets:
-                stream.seek(self.offsets[day])
+            if info["offset"] is not None:
+                stream.seek(info["offset"])
             else:
-                header = next(csv.reader([stream.readline().decode("utf-8")]))
-                if tuple(header) != CSV_FIELDS:
-                    raise ValueError(f"Unexpected averages CSV header in {path}")
+                read_average_header(stream, path)
             for _ in range(min(DB_BATCH_ROWS, info["available"] - info["uploaded"])):
                 line = stream.readline()
                 if not line.endswith(b"\n"):
@@ -502,9 +570,8 @@ class DatabaseWorker:
     def save_average_progress(self):
         day, path, uploaded, end_offset, count = self.pending_average
         atomic_text(path.with_suffix(".bookmark"), f"{uploaded}\n")
-        self.offsets[day] = end_offset
         with self.session.lock:
-            self.session.csv_days[day]["uploaded"] = uploaded
+            self.session.csv_days[day].update(uploaded=uploaded, offset=end_offset)
             self.session.stats["averages_uploaded"] += count
             remaining = self.session.stats["averages_saved"] - self.session.stats["averages_uploaded"]
         self.pending_average = None
@@ -601,8 +668,8 @@ class DatabaseWorker:
         finally:
             self.close_connection()
             if self.pending_average is not None or self.pending_root is not None:
-                message = ("Database accepted data, but a local bookmark/rename is still pending. "
-                           "Review this run's upload progress before postprocessing to avoid replaying accepted data.")
+                message = (f"{UNSAVED_UPLOAD_PROGRESS} "
+                           "Review this run's upload progress before resuming or postprocessing to avoid replaying accepted data.")
                 self.session.log.error(message)
                 self.session.set_status(error=message)
                 self.session.alert("database-files", "evo " + message)
@@ -639,13 +706,28 @@ def reduce_points(points, start, end, buckets=300):
 
 
 class Session:
-    def __init__(self, args, computer):
+    def __init__(self, args, computer, previous_run=None):
         self.args, self.computer = args, computer
         self.folder = DATA_ROOT / "DAQ" / args.run_name
-        self.folder.parent.mkdir(parents=True, exist_ok=True)
-        self.folder.mkdir(exist_ok=False)
-        (self.folder / "RAW").mkdir()
-        (self.folder / "averages").mkdir()
+        self.csv_days = {}
+        self.pending_roots = deque()
+        self.last_root_part = unfinished = 0
+        if previous_run is None:
+            self.folder.parent.mkdir(parents=True, exist_ok=True)
+            self.folder.mkdir(exist_ok=False)
+            (self.folder / "RAW").mkdir()
+            (self.folder / "averages").mkdir()
+        else:
+            self.csv_days = saved_average_progress(self.folder)
+            self.last_root_part, self.pending_roots, unfinished = saved_root_progress(self.folder, args.run_name)
+        saved = sum(info["available"] for info in self.csv_days.values())
+        uploaded = sum(info["uploaded"] for info in self.csv_days.values())
+        if previous_run is not None and (saved > uploaded or self.pending_roots):
+            statistics = previous_run.get("statistics")
+            error = statistics.get("error") if isinstance(statistics, dict) else None
+            if isinstance(error, str) and error.startswith(UNSAVED_UPLOAD_PROGRESS):
+                raise ValueError(f"{UNSAVED_UPLOAD_PROGRESS} Review the previous session's upload progress before continuing")
+
         self.log = logging.getLogger(f"evo.{id(self)}")
         self.log.setLevel(logging.INFO)
         self.log.propagate = False
@@ -672,20 +754,20 @@ class Session:
         self.recent = deque(maxlen=2501)
         self.latest_ns = {}
         self.last_channel_send = {}
-        self.csv_days = {}
-        self.pending_roots = deque()
         self.stats = dict(state="connecting", synthetic=args.demo, error=None, stop_reason=None,
                           elapsed_s=0, target_qps=args.qps, achieved_qps=0, measurements_received=0,
                           records_written=0, records_synced=0, current_file=None, last_sync_time=None,
                           connection_id=0, reconnect_attempts=0, latest={"voltage": None, "current": None},
                           identity=None, settings_snapshot={}, settings_captured_time=None,
                           last_notification=None, sequence=0, output_dir=str(self.folder),
-                          averages_saved=0, averages_uploaded=0, pending_root_files=0,
+                          averages_saved=saved, averages_uploaded=uploaded, pending_root_files=len(self.pending_roots),
                           lost_readings=0, lost_averages=0,
                           internet_state="unknown", last_heartbeat_time=None,
                           heartbeat_state="disabled (demo)" if args.demo else "waiting",
                           database_state="disabled (demo)" if args.demo else "waiting")
-        self.run_info = dict(schema_version=2, run_name=args.run_name, created_time=local_now(),
+        session_started = local_now()
+        created_time = session_started if previous_run is None else previous_run["created_time"]
+        self.run_info = dict(schema_version=2, run_name=args.run_name, created_time=created_time,
                              computer=computer, device=DEVICE, table=TABLE, synthetic=args.demo,
                              evo_host=args.evo_host, evo_port=args.evo_port, evo_serial=args.evo_serial,
                              qps=args.qps, root_file_mb=args.root_file_mb,
@@ -694,7 +776,15 @@ class Session:
                              value_decimal_places=4, time_zone="computer local time",
                              average_channels=["mean_voltage_V", "mean_current_mA"],
                              root_directory=f"evo/DAQ/{args.run_name}/RAW", state="recording")
+        if previous_run is not None:
+            self.run_info["resumed_time"] = session_started
         atomic_text(self.folder / "run.json", json.dumps(self.run_info, indent=2) + "\n")
+        if previous_run is not None:
+            self.log.info("Continuing %s with %s saved averages (%s pending) and %s ROOT files pending registration. "
+                          "Next ROOT part is %06d.", args.run_name, saved, saved - uploaded,
+                          len(self.pending_roots), self.last_root_part + 1)
+            if unfinished:
+                self.log.warning("Kept %s unfinished .writing.root file(s) from earlier sessions", unfinished)
 
     def set_status(self, **values):
         with self.lock:
@@ -1077,8 +1167,8 @@ def parse_args(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(
         description="Read-only EVO acquisition: raw ROOT and one-second CSV/PostgreSQL averages.",
-        epilog="Run without arguments for interactive setup (run name, EVO host and GUI choice).")
-    parser.add_argument("--run-name", required=True, type=validate_run_name, help="Exact new folder name under ~/evo/DAQ")
+        epilog="Run without arguments for interactive setup. An existing run name asks for confirmation.")
+    parser.add_argument("--run-name", required=True, type=validate_run_name, help="Exact run folder name under ~/evo/DAQ")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--evo-host", help="EVO IP address or hostname")
     target.add_argument("--demo", action="store_true", help="Use evo_demo.py; disable PostgreSQL and Telegram")
@@ -1104,6 +1194,23 @@ def parse_args(argv=None):
     return args
 
 
+def confirm_resume(folder):
+    print(f"Run folder {folder} already exists. New data will be added to this run.")
+    try:
+        while True:
+            answer = input("Continue this run? (yes/no; press Enter for no): ").strip().lower()
+            if answer in {"yes", "y"}:
+                return True
+            if answer in {"", "no", "n"}:
+                return False
+            print("Please enter yes or no.")
+    except EOFError:
+        raise SystemExit("Continuing an existing run requires confirmation in the terminal.") from None
+    except KeyboardInterrupt:
+        print("\nRun cancelled.", file=sys.stderr)
+        raise SystemExit(130) from None
+
+
 def main(argv=None):
     args = parse_args(argv)
     computer = os.getenv("COMPUTER_NAME", "").strip()
@@ -1111,29 +1218,34 @@ def main(argv=None):
         raise SystemExit("Set COMPUTER_NAME before a real run, as for the existing ROOT scripts.")
     computer = computer or socket.gethostname()
     folder = DATA_ROOT / "DAQ" / args.run_name
-    if folder.exists():
-        raise SystemExit(f"Run {args.run_name!r} already exists at {folder}. Choose a different --run-name.")
-    if not args.demo:
-        try:
-            load_database_config()
-        except ValueError as error:
-            raise SystemExit(f"Cannot start real EVO acquisition: {error}") from None
-    simulator = lease = session = viewer = None
+    simulator = lease = run_lease = session = viewer = None
     threads = []
     previous_handlers = {}
     try:
+        try:
+            run_lease = RunFolderLease(folder)
+            run_lease.acquire()
+            previous_run = None
+            if folder.exists():
+                if not confirm_resume(folder):
+                    print("Run cancelled.")
+                    return 0
+                previous_run = read_run_metadata(folder, args, computer)
+            if not args.demo:
+                load_database_config()
+                lease = InstrumentLease(args.evo_host, args.evo_port, args.evo_serial)
+                lease.acquire()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SystemExit(f"Cannot start EVO acquisition: {error}") from None
         if args.demo:
             from evo_demo import start_simulator, DEMO_SERIAL
             simulator = start_simulator()
             args.evo_host, args.evo_port = simulator.server_address
             args.evo_serial = DEMO_SERIAL
-        else:
-            lease = InstrumentLease(args.evo_host, args.evo_port, args.evo_serial)
-            lease.acquire()
         try:
-            session = Session(args, computer)
-        except FileExistsError:
-            raise SystemExit(f"Run {args.run_name!r} already exists at {folder}. Choose a different --run-name.") from None
+            session = Session(args, computer, previous_run=previous_run)
+        except (OSError, ValueError, csv.Error) as error:
+            raise SystemExit(f"Cannot start EVO acquisition: {error}") from None
 
         def request_stop(_signal, _frame):
             # A repeated Ctrl+C must not interrupt or re-enter final file saving.
@@ -1171,7 +1283,8 @@ def main(argv=None):
                                 statistics=session.snapshot())
         atomic_text(folder / "run.json", json.dumps(session.run_info, indent=2, allow_nan=False) + "\n")
         status = session.snapshot()
-        session.log.info("Local recording finished: %s raw readings saved; %s averages saved, %s pending; %s ROOT files pending registration.",
+        session.log.info("Local recording finished: %s raw readings saved this session; %s averages saved in this run, "
+                         "%s pending; %s ROOT files pending registration.",
                          status["records_written"], status["averages_saved"], status["averages_pending"], status["pending_root_files"])
         return int(bool(status["error"]))
     finally:
@@ -1198,6 +1311,8 @@ def main(argv=None):
             for handler in list(session.log.handlers):
                 handler.close()
                 session.log.removeHandler(handler)
+        if run_lease is not None:
+            run_lease.close()
 
 
 if __name__ == "__main__":

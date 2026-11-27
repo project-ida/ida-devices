@@ -16,8 +16,8 @@ are sent in total. No settings, output-switching or reset commands are allowed.
 
 Optional stop/on_idle/on_notification arguments let an acquisition loop stop
 promptly, advance its clock while waiting, and report supply notifications.
-They do not give this module access to application state. InstrumentLease
-provides the real acquisition script's cross-process connection reservation.
+They do not give this module access to application state. InstrumentLease and
+RunFolderLease reserve the connection and run folder across local processes.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -109,10 +110,11 @@ class Reply:
                        self.receive_ns, self.value, self.completed_us)
 
 
-class InstrumentLease:
-    """One real reader per serial/endpoint; OS locks disappear after a crash."""
-    def __init__(self, host, port, serial):
-        self.keys = (f"serial:{serial}", f"endpoint:{host.lower()}:{port}")
+class LocalLease:
+    """Reserve local resources until the process closes its handles or exits."""
+    def __init__(self, keys, resource):
+        self.keys = keys
+        self.resource = resource
         self.handles = []
 
     def acquire(self):
@@ -131,10 +133,10 @@ class InstrumentLease:
                     handle = kernel.CreateMutexW(None, False, "Global\\" + name)
                     error = ctypes.get_last_error()
                     if not handle:
-                        raise OSError("Cannot reserve the EVO connection")
+                        raise OSError(f"Cannot reserve {self.resource}")
                     if error == 183:
                         kernel.CloseHandle(handle)
-                        raise RuntimeError("Another reader is already using this EVO serial or address")
+                        raise RuntimeError(f"Another process is already using {self.resource}")
                     self.handles.append((kernel, handle))
                 else:
                     import fcntl
@@ -143,7 +145,7 @@ class InstrumentLease:
                         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except OSError:
                         stream.close()
-                        raise RuntimeError("Another reader is already using this EVO serial or address") from None
+                        raise RuntimeError(f"Another process is already using {self.resource}") from None
                     self.handles.append((None, stream))
         except Exception:
             self.close()
@@ -156,6 +158,19 @@ class InstrumentLease:
             else:
                 kernel.CloseHandle(handle)
         self.handles.clear()
+
+
+class InstrumentLease(LocalLease):
+    """One real reader per serial and endpoint."""
+    def __init__(self, host, port, serial):
+        super().__init__((f"serial:{serial}", f"endpoint:{host.lower()}:{port}"), "this EVO serial or address")
+
+
+class RunFolderLease(LocalLease):
+    """Allow one process to append data or update upload progress for this run."""
+    def __init__(self, folder):
+        path = os.path.normcase(str(Path(folder).resolve()))
+        super().__init__((f"run-folder:{path}",), f"EVO run folder {folder}")
 
 
 class EvoDevice:

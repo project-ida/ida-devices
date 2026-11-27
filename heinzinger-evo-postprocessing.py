@@ -61,6 +61,8 @@ import sys
 import threading
 import time
 
+from libs.evo_device import RunFolderLease
+
 
 CSV_FIELDS = ("time", "voltage_V", "current_mA")
 DB_BATCH_ROWS = 1000
@@ -320,11 +322,14 @@ def parse_args(argv=None):
 
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    database = None
+    database = run_lease = None
     previous_handlers = {}
     stop = threading.Event()
     try:
         args = parse_args(argv)
+        if not args.dry_run:
+            run_lease = RunFolderLease(args.run_folder)
+            run_lease.acquire()
         info, csv_jobs, root_jobs = inspect_run(args.run_folder)
         pending_rows = sum(job["total"] - job["uploaded"] for job in csv_jobs)
         if args.dry_run:
@@ -362,7 +367,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         LOG.info("Postprocessing cancelled.")
         return 130
-    except (OSError, ValueError, csv.Error) as error:
+    except (OSError, ValueError, RuntimeError, csv.Error) as error:
         LOG.error("Postprocessing stopped: %s. Remaining work is left on disk.", error)
         return 1
     except Exception:
@@ -371,6 +376,8 @@ def main(argv=None):
     finally:
         if database is not None:
             database.close()
+        if run_lease is not None:
+            run_lease.close()
         for number, handler in previous_handlers.items():
             signal.signal(number, handler)
 
