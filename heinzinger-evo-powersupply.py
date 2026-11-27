@@ -40,6 +40,16 @@ network/database outages still allow acquisition and queue data for retry.
 Database operations and alerts run in background threads, with bounded network
 waits and rate-limited notifications. Telegram credentials remain optional.
 
+For optional Healthchecks monitoring, put healthchecks_credentials.py beside
+this script with the computer's UUID, as for CAEN. During real runs EVO sends
+a heartbeat about once a minute, even while database uploads are retrying.
+
+EVO sends one Telegram alert per database incident after five minutes of
+upload failures while internet checks pass. Recording continues locally and
+uploads retry automatically. Recovery and catch-up are reported in the log.
+Failed ROOT/CSV writes and discarded readings prompt immediate alerts, with
+repeats limited to once every five minutes per type.
+
 Files and timings
 -----------------
     ~/evo/DAQ/<run-name>/run.json, run.log
@@ -68,8 +78,9 @@ Catch-up messages report how many rows were uploaded and how many remain.
 Brief Windows file-sharing errors during replacement are retried locally.
 After a confirmed database commit, retry only the bookmark/rename if it fails;
 do not repeat that INSERT while this process is running. Local file failures
-are reported separately from database outages. Only local failures persisting
-for 30 seconds generate a Telegram alert; acquisition and display continue.
+are reported separately from database outages. Local upload-progress failures
+persisting for 30 seconds generate a Telegram alert; acquisition and display
+continue. Actual ROOT/CSV write failures use the existing immediate alerts.
 
 Raw writing uses chunks (1,000 readings or five seconds), independent of the
 averages. Actual file size is checked after each write; closing metadata and
@@ -131,6 +142,9 @@ ROOT_FLUSH_SECONDS = 5.0
 DB_RETRY_SECONDS = 5.0
 DB_BATCH_ROWS = 1000
 DB_SHUTDOWN_SECONDS = 5.0
+DB_ALERT_SECONDS = 300.0
+HEARTBEAT_INTERVAL_SECONDS = 60.0
+NETWORK_STATUS_MAX_AGE_SECONDS = 120.0
 FILE_REPLACE_ATTEMPTS = 6
 LOCAL_FILE_ALERT_SECONDS = 30.0
 HISTORY_SECONDS = 120.0
@@ -399,6 +413,7 @@ class DatabaseWorker:
         self.shutdown_deadline = None
         self.pending_average = None  # Confirmed commit awaiting its local bookmark.
         self.pending_root = None  # Confirmed registration awaiting its rename.
+        self.database_alerted = False
 
     @staticmethod
     def connect():
@@ -417,6 +432,26 @@ class DatabaseWorker:
             except Exception:
                 pass
         self.connection = None
+
+    def maybe_alert_database(self, offline_since):
+        if self.database_alerted:
+            return
+        now = time.monotonic()
+        with self.session.lock:
+            online = self.session.network_online
+            checked = self.session.network_checked_at
+            online_since = self.session.network_online_since
+        if not online or checked is None or online_since is None or now - checked > NETWORK_STATUS_MAX_AGE_SECONDS:
+            return
+        # A general connectivity outage restarts the database-only delay.
+        if now - max(offline_since, online_since) < DB_ALERT_SECONDS:
+            return
+        remaining = self.session.snapshot()["averages_pending"]
+        self.session.alert("database",
+                           f"evo database uploads have failed for at least {DB_ALERT_SECONDS / 60:g} minutes "
+                           f"while internet checks are passing. Recording continues locally; {remaining} one-second "
+                           "rows are pending. Do not restart EVO: it will keep retrying and catch up automatically.")
+        self.database_alerted = True
 
     def upload_averages(self):
         if self.pending_average is not None:
@@ -506,8 +541,8 @@ class DatabaseWorker:
 
     def run(self):
         offline = False
+        offline_since = None
         local_error_since = None
-        local_alerted = False
         try:
             while True:
                 if self.session.recording_done.is_set():
@@ -526,14 +561,15 @@ class DatabaseWorker:
                     self.register_root()
                     if local_error_since is not None:
                         self.session.log.info("Local upload progress update completed; processing pending work")
-                        if local_alerted:
-                            self.session.alert("database-files-recovered", "evo local upload progress update completed")
                         local_error_since = None
-                        local_alerted = False
                     if offline:
-                        self.session.log.info("Database connection restored; processing pending work")
-                        self.session.alert("database-recovered", "evo database connection restored")
+                        elapsed = time.monotonic() - offline_since
+                        remaining = self.session.snapshot()["averages_pending"]
+                        self.session.log.info("Database connection restored after %.1fs of retries; %s one-second rows pending",
+                                              elapsed, remaining)
                     offline = False
+                    offline_since = None
+                    self.database_alerted = False
                     self.session.set_status(database_state="connected")
                 except Exception as error:
                     local_error = isinstance(error, OSError) and not isinstance(error, (ConnectionError, TimeoutError))
@@ -547,14 +583,14 @@ class DatabaseWorker:
                                 "every %.0fs without resending confirmed commits.", error, DB_RETRY_SECONDS)
                         if time.monotonic() - local_error_since >= LOCAL_FILE_ALERT_SECONDS:
                             self.session.alert("database-files", f"evo local upload progress update is pending: {error}")
-                            local_alerted = True
                     else:
                         self.close_connection()
                         self.session.set_status(database_state="offline")
                         if not offline:
+                            offline_since = time.monotonic()
                             self.session.log.warning("Database work pending: %s. Acquisition continues; retrying every %.0fs.",
                                                      error, DB_RETRY_SECONDS)
-                        self.session.alert("database", f"evo database work is pending: {error}")
+                        self.maybe_alert_database(offline_since)
                         offline = True
                     # Unsubmitted work can wait for postprocessing. Give a
                     # confirmed commit its shutdown grace to save local progress.
@@ -628,6 +664,9 @@ class Session:
         self.notification_stop = threading.Event()
         self.notifications = queue.Queue(maxsize=32)
         self.alert_times = {}
+        self.network_online = None
+        self.network_checked_at = None
+        self.network_online_since = None
         self.messages = queue.Queue(maxsize=MAX_PENDING_READINGS)
         self.history = deque(maxlen=math.ceil(args.qps * HISTORY_SECONDS * 2) + 64)
         self.recent = deque(maxlen=2501)
@@ -643,6 +682,8 @@ class Session:
                           last_notification=None, sequence=0, output_dir=str(self.folder),
                           averages_saved=0, averages_uploaded=0, pending_root_files=0,
                           lost_readings=0, lost_averages=0,
+                          internet_state="unknown", last_heartbeat_time=None,
+                          heartbeat_state="disabled (demo)" if args.demo else "waiting",
                           database_state="disabled (demo)" if args.demo else "waiting")
         self.run_info = dict(schema_version=2, run_name=args.run_name, created_time=local_now(),
                              computer=computer, device=DEVICE, table=TABLE, synthetic=args.demo,
@@ -684,6 +725,61 @@ class Session:
                 send_telegram_alert(message)
             except Exception as error:
                 self.log.warning("Telegram alert could not be sent: %s", error)
+
+    def update_network_status(self, online, heartbeat_ok):
+        now = time.monotonic()
+        with self.lock:
+            previous = self.network_online
+            stale = self.network_checked_at is None or now - self.network_checked_at > NETWORK_STATUS_MAX_AGE_SECONDS
+            if online and (previous is not True or stale):
+                self.network_online_since = now
+            elif not online:
+                self.network_online_since = None
+            self.network_online = online
+            self.network_checked_at = now
+            self.stats["internet_state"] = "online" if online else "unavailable"
+            if heartbeat_ok:
+                self.stats["last_heartbeat_time"] = local_now()
+        if not online and previous is not False:
+            self.log.warning("Internet check failed; database-only Telegram alerts deferred. Recording and retries continue.")
+        elif online and previous is False:
+            self.log.info("Internet check passed again; recording and database retries continue")
+
+    def monitor(self):
+        """Keep heartbeat/probes separate from acquisition, saving and DB retries."""
+        if self.args.demo:
+            return
+        from libs.network import internet_available
+        try:
+            from libs import heartbeat
+        except (ImportError, OSError, SyntaxError, ValueError, TypeError, AttributeError):
+            heartbeat = None
+        if heartbeat is not None and heartbeat.UUID:
+            self.log.info("EVO heartbeat enabled; sending about every %.0fs", HEARTBEAT_INTERVAL_SECONDS)
+        else:
+            heartbeat = None
+            self.set_status(heartbeat_state="disabled")
+            self.log.warning("EVO heartbeat disabled. Check that requests and healthchecks_credentials.py with UUID are available.")
+        heartbeat_failed = False
+        while not self.stop.is_set():
+            heartbeat_ok = False
+            try:
+                if heartbeat is not None:
+                    heartbeat_ok = heartbeat.send_heartbeat()
+                    self.set_status(heartbeat_state="sent" if heartbeat_ok else "failed")
+                    if not heartbeat_ok and not heartbeat_failed:
+                        self.log.warning("EVO heartbeat failed; it will retry in the background")
+                    elif heartbeat_ok and heartbeat_failed:
+                        self.log.info("EVO heartbeat sending resumed")
+                    heartbeat_failed = not heartbeat_ok
+                online = heartbeat_ok or internet_available()
+            except Exception as error:
+                # Do not print a URL or credential from an unexpected error.
+                self.log.warning("Monitoring check failed (%s); it will retry", type(error).__name__)
+                online = False
+            self.update_network_status(online, heartbeat_ok)
+            if self.stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+                break
 
     def lost_readings(self, count, reason):
         with self.lock:
@@ -1060,6 +1156,7 @@ def main(argv=None):
         if not args.demo:
             threads.append(threading.Thread(target=DatabaseWorker(session).run, name="evo-database"))
             threading.Thread(target=session.notify, name="evo-notifications", daemon=True).start()
+            threading.Thread(target=session.monitor, name="evo-monitoring", daemon=True).start()
         for thread in threads:
             thread.start()
         while not session.stop.wait(.2):
