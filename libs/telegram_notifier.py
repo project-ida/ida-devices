@@ -80,5 +80,8 @@ def send_telegram_alert(message, bot_token=None, chat_id=None):
             print(f"[{datetime.now()}] Telegram alert failed: {response.json().get('description', 'Unknown error')}")
             return False
     except requests.RequestException as e:
-        print(f"[{datetime.now()}] Telegram alert failed due to network error: {e}")
+        # Requests may include the complete API URL in an exception. Its path
+        # contains the bot token, so remove that credential before logging.
+        detail = str(e).replace(str(bot_token), "[REDACTED]")
+        print(f"[{datetime.now()}] Telegram alert failed due to network error: {detail}")
         return False

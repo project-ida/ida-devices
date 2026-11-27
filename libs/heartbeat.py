@@ -26,6 +26,8 @@ def send_heartbeat():
     Returns:
         bool: True if the ping was sent successfully, False otherwise.
     """
+    if not UUID:
+        return False
     try:
         response = requests.get(f"https://hc-ping.com/{UUID}", timeout=10)
         response.raise_for_status()  # Raise an exception for 4xx/5xx errors
@@ -33,9 +35,11 @@ def send_heartbeat():
         if response.text.strip().startswith("OK"):
             return True
         else:
-            print(f"[{datetime.now()}] Heartbeat send failed: Unexpected response: {repr(response.text)}")
+            print(f"[{datetime.now()}] Heartbeat send failed: unexpected response (HTTP {response.status_code}).")
             return False
 
     except requests.RequestException as e:
-        print(f"[{datetime.now()}] Heartbeat send failed due to network error: {e}")
+        # Request errors can include the ping URL and its UUID.
+        detail = str(e).replace(str(UUID), "[REDACTED]")
+        print(f"[{datetime.now()}] Heartbeat send failed due to network error: {detail}")
         return False
