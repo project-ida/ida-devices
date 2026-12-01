@@ -67,7 +67,11 @@ def main():
 
         # *.root excludes both pending .root files and in-progress .writing.root
         # files at every folder depth. Registered .root2 files remain eligible.
-        rclone_command = f'rclone copy -v --progress "{source_folder}" "{destination_folder}" --exclude "*.root"'
+        # *.tmp skips working copies such as .bookmark.tmp and run.json.tmp.
+        rclone_command = (
+            f'rclone copy -v --progress "{source_folder}" "{destination_folder}" '
+            '--exclude "*.root" --exclude "*.tmp"'
+        )
         try:
             result = subprocess.run(rclone_command, shell=True, capture_output=False, text=True)
             if result.returncode != 0:

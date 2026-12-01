@@ -46,9 +46,10 @@ For optional Healthchecks monitoring, put healthchecks_credentials.py beside
 this script with the computer's UUID, as for CAEN. During real runs EVO sends
 a heartbeat about once a minute, even while database uploads are retrying.
 
-EVO sends one Telegram alert per database incident after five minutes of
-upload failures while internet checks pass. Recording continues locally and
-uploads retry automatically. Recovery and catch-up are reported in the log.
+EVO sends one Telegram alert when database or local file errors delay uploads
+for 30 minutes. Database alerts require passing internet checks throughout
+that time. Recording continues locally and uploads retry automatically.
+Recovery and catch-up are reported in the log.
 Failed ROOT/CSV writes and discarded readings prompt immediate alerts, with
 repeats limited to once every five minutes per type.
 
@@ -76,12 +77,8 @@ CSV BEFORE it is eligible for upload. A bookmark is the number of data rows
 temporary-file replacement; CSVs remain local backups. Backlog inserts use
 batches; healthy operation sends each second as soon as possible.
 Catch-up messages report how many rows were uploaded and how many remain.
-Brief Windows file-sharing errors during replacement are retried locally.
-After a confirmed database commit, retry only the bookmark/rename if it fails;
-do not repeat that INSERT while this process is running. Local file failures
-are reported separately from database outages. Local upload-progress failures
-persisting for 30 seconds generate a Telegram alert; acquisition and display
-continue. Actual ROOT/CSV write failures use the existing immediate alerts.
+If a local file delays uploads, EVO logs the error and retries. After a
+confirmed database commit it retries the bookmark or rename.
 
 Raw writing uses chunks (1,000 readings or five seconds), independent of the
 averages. Actual file size is checked after each write; closing metadata and
@@ -141,11 +138,10 @@ ROOT_FLUSH_SECONDS = 5.0
 DB_RETRY_SECONDS = 5.0
 DB_BATCH_ROWS = 1000
 DB_SHUTDOWN_SECONDS = 5.0
-DB_ALERT_SECONDS = 300.0
+UPLOAD_ALERT_SECONDS = 30 * 60
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 NETWORK_STATUS_MAX_AGE_SECONDS = 120.0
 FILE_REPLACE_ATTEMPTS = 6
-LOCAL_FILE_ALERT_SECONDS = 30.0
 HISTORY_SECONDS = 120.0
 MAX_PENDING_READINGS = 30000
 CSV_FIELDS = ("time", "voltage_V", "current_mA")
@@ -483,7 +479,7 @@ class DatabaseWorker:
         self.shutdown_deadline = None
         self.pending_average = None  # Confirmed commit awaiting its local bookmark.
         self.pending_root = None  # Confirmed registration awaiting its rename.
-        self.database_alerted = False
+        self.upload_alerted = False
 
     @staticmethod
     def connect():
@@ -503,25 +499,33 @@ class DatabaseWorker:
                 pass
         self.connection = None
 
-    def maybe_alert_database(self, offline_since):
-        if self.database_alerted:
-            return
+    def maybe_alert_upload_stall(self, stalled_since, local_error):
         now = time.monotonic()
-        with self.session.lock:
-            online = self.session.network_online
-            checked = self.session.network_checked_at
-            online_since = self.session.network_online_since
-        if not online or checked is None or online_since is None or now - checked > NETWORK_STATUS_MAX_AGE_SECONDS:
+        if self.upload_alerted or self.session.stop.is_set() or now - stalled_since < UPLOAD_ALERT_SECONDS:
             return
-        # A general connectivity outage restarts the database-only delay.
-        if now - max(offline_since, online_since) < DB_ALERT_SECONDS:
-            return
-        remaining = self.session.snapshot()["averages_pending"]
-        self.session.alert("database",
-                           f"evo database uploads have failed for at least {DB_ALERT_SECONDS / 60:g} minutes "
-                           f"while internet checks are passing. Recording continues locally; {remaining} one-second "
-                           "rows are pending. Do not restart EVO: it will keep retrying and catch up automatically.")
-        self.database_alerted = True
+        minutes = UPLOAD_ALERT_SECONDS / 60
+        if local_error:
+            self.session.alert(
+                "database-files",
+                f"EVO uploads have been delayed for at least {minutes:g} minutes. A local file is blocking "
+                "uploads. Recording continues. Leave EVO running and check run.log on the acquisition computer.")
+        else:
+            with self.session.lock:
+                online = self.session.network_online
+                checked = self.session.network_checked_at
+                online_since = self.session.network_online_since
+            if not online or checked is None or online_since is None or now - checked > NETWORK_STATUS_MAX_AGE_SECONDS:
+                return
+            # A general connectivity outage restarts the database-only delay.
+            if now - online_since < UPLOAD_ALERT_SECONDS:
+                return
+            remaining = self.session.snapshot()["averages_pending"]
+            self.session.alert(
+                "database",
+                f"EVO uploads have been delayed for at least {minutes:g} minutes while internet checks are passing. "
+                f"The latest database upload failed. Recording continues locally with {remaining} one-second rows "
+                "pending. Leave EVO running to retry and catch up automatically.")
+        self.upload_alerted = True
 
     def upload_averages(self):
         if self.pending_average is not None:
@@ -607,9 +611,9 @@ class DatabaseWorker:
         return True
 
     def run(self):
-        offline = False
+        stalled_since = None
         offline_since = None
-        local_error_since = None
+        local_update_pending = False
         try:
             while True:
                 if self.session.recording_done.is_set():
@@ -626,39 +630,40 @@ class DatabaseWorker:
                         self.connection = self.connect_factory()
                     self.upload_averages()
                     self.register_root()
-                    if local_error_since is not None:
+                    if local_update_pending:
                         self.session.log.info("Local upload progress update completed; processing pending work")
-                        local_error_since = None
-                    if offline:
+                        local_update_pending = False
+                    if offline_since is not None:
                         elapsed = time.monotonic() - offline_since
                         remaining = self.session.snapshot()["averages_pending"]
                         self.session.log.info("Database connection restored after %.1fs of retries; %s one-second rows pending",
                                               elapsed, remaining)
-                    offline = False
-                    offline_since = None
-                    self.database_alerted = False
+                        offline_since = None
+                    stalled_since = None
+                    self.upload_alerted = False
                     self.session.set_status(database_state="connected")
                 except Exception as error:
+                    now = time.monotonic()
+                    if stalled_since is None:
+                        stalled_since = now
                     local_error = isinstance(error, OSError) and not isinstance(error, (ConnectionError, TimeoutError))
                     if local_error:
                         self.session.set_status(database_state="connected (local file update pending)"
                                                 if self.connection is not None else "local file access error")
-                        if local_error_since is None:
-                            local_error_since = time.monotonic()
+                        if not local_update_pending:
                             self.session.log.warning(
                                 "Local upload progress update pending: %s. Acquisition continues; retrying local work "
                                 "every %.0fs without resending confirmed commits.", error, DB_RETRY_SECONDS)
-                        if time.monotonic() - local_error_since >= LOCAL_FILE_ALERT_SECONDS:
-                            self.session.alert("database-files", f"evo local upload progress update is pending: {error}")
+                        local_update_pending = True
                     else:
+                        local_update_pending = False
                         self.close_connection()
                         self.session.set_status(database_state="offline")
-                        if not offline:
-                            offline_since = time.monotonic()
+                        if offline_since is None:
+                            offline_since = now
                             self.session.log.warning("Database work pending: %s. Acquisition continues; retrying every %.0fs.",
                                                      error, DB_RETRY_SECONDS)
-                        self.maybe_alert_database(offline_since)
-                        offline = True
+                    self.maybe_alert_upload_stall(stalled_since, local_error)
                     # Unsubmitted work can wait for postprocessing. Give a
                     # confirmed commit its shutdown grace to save local progress.
                     if self.session.recording_done.wait(DB_RETRY_SECONDS):
@@ -672,7 +677,10 @@ class DatabaseWorker:
                            "Review this run's upload progress before resuming or postprocessing to avoid replaying accepted data.")
                 self.session.log.error(message)
                 self.session.set_status(error=message)
-                self.session.alert("database-files", "evo " + message)
+                self.session.alert(
+                    "database-files-on-stop",
+                    "EVO stopped before it could save its upload progress. Check run.log before restarting "
+                    "or running post-processing to avoid uploading data twice.")
 
 
 def reduce_points(points, start, end, buckets=300):
