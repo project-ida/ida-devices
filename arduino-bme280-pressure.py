@@ -2,17 +2,22 @@ import time
 import serial
 import logging
 import argparse
-import numpy as np
 import csv
 import sys
 import os
-from collections import namedtuple
 from datetime import datetime
+from pathlib import Path
+from threading import Event, Lock, Thread
+from uuid import uuid4
 import re
 
 BME_PATTERN = re.compile(
     r"^temperature:(-?\d+\.\d+)\*C\s+pressure:(\d+\.\d+)hPa\s+humidity:(\d+\.\d+)%\s+altitude:(-?\d+\.\d+)m$"
 )
+CSV_HEADER = ("Timestamp", "Temperature (°C)", "Pressure (hPa)", "Humidity (%)", "Altitude (m)")
+DB_RETRY_SECONDS = 5
+DB_BATCH_ROWS = 1000
+DB_SHUTDOWN_SECONDS = 5
 
 # Add the parent directory (../) to the Python path
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -47,36 +52,176 @@ class ArduinoBME280Reader:
             logging.warning(f"Error reading from Arduino: {e}")
             return None
 
-def init_db():
-    from ida_db import pglogger
-    import psql_credentials as creds_cloud
-    try:
-        db_cloud = pglogger(creds_cloud)
-        logging.info("Database connection initialized.")
-        return db_cloud
-    except Exception as e:
-        logging.error(f"Failed to initialize database connection: {e}")
-        return None
 
-def reconnect_db():
-    logging.warning("Attempting to reconnect to the database...")
-    try:
-        return init_db()
-    except Exception as e:
-        logging.error(f"Reconnection failed: {e}")
-        return None
+class CsvLogger:
+    """Save daily CSVs and upload this session's rows with one bookmark per file."""
 
-def setup_csv():
-    CsvHandle = namedtuple('CsvHandle', ['writer', 'file'])
-    start_time = datetime.now()
-    timestamp = start_time.strftime("%Y%m%d_%H%M%S")
-    filename = f"{timestamp}_bme280_data.csv"
-    csv_file = open(filename, 'w', newline='')
-    csv_writer = csv.writer(csv_file)
-    csv_writer.writerow(["Timestamp", "Temperature (°C)", "Pressure (hPa)", "Humidity (%)", "Altitude (m)"])
-    logging.info(f"CSV logging started. File: {filename}")
-    return CsvHandle(writer=csv_writer, file=csv_file)
-    
+    def __init__(self, table):
+        import psycopg2
+        import psql_credentials as creds
+
+        self.driver = psycopg2
+        self.connection_options = dict(
+            host=creds.PGHOST, port=creds.PGPORT, dbname=creds.PGDATABASE,
+            user=creds.PGUSER, password=creds.PGPASSWORD,
+            connect_timeout=3, options="-c statement_timeout=5000",
+            keepalives=1, keepalives_idle=5, keepalives_interval=2, keepalives_count=2,
+        )
+        self.table = table
+        self.stem = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}"
+        self.file = self.writer = self.day = None
+        self.days = {}
+        self.lock = Lock()
+        self.wake = Event()
+        self.finished = Event()
+        self.shutdown_at = float("inf")
+        self.worker = Thread(target=self.upload, name="csv-uploader", daemon=True)
+        self.worker.start()
+
+    @staticmethod
+    def save_bookmark(path, uploaded):
+        bookmark = path.with_suffix(".bookmark")
+        temporary = path.with_suffix(".bookmark.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(f"{uploaded}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, bookmark)
+
+    def open_day(self, day):
+        if self.file is not None:
+            self.file.close()
+        self.file = self.writer = self.day = None
+        path = Path(f"{self.stem}_{day}_bme280_data.csv")
+        new_file = day not in self.days
+        stream = path.open("x" if new_file else "a", newline="", encoding="utf-8")
+        writer = csv.writer(stream)
+        if new_file:
+            try:
+                writer.writerow(CSV_HEADER)
+                stream.flush()
+                os.fsync(stream.fileno())
+                offset = os.fstat(stream.fileno()).st_size
+                self.save_bookmark(path, 0)
+            except OSError:
+                stream.close()
+                path.unlink()
+                raise
+            with self.lock:
+                self.days[day] = dict(path=path, saved=0, uploaded=0, offset=offset)
+            logging.info("CSV logging started. File: %s", path)
+        self.file, self.writer, self.day = stream, writer, day
+
+    def append(self, timestamp, fields):
+        day = timestamp[:10]
+        if day != self.day:
+            self.open_day(day)
+        position = self.file.tell()
+        try:
+            self.writer.writerow([timestamp, *fields])
+            self.file.flush()
+            os.fsync(self.file.fileno())
+        except OSError:
+            self.file.seek(position)
+            self.file.truncate()
+            raise
+        with self.lock:
+            self.days[day]["saved"] += 1
+        self.wake.set()
+
+    def read_batch(self, info):
+        rows = []
+        with info["path"].open("rb") as stream:
+            stream.seek(info["offset"])
+            for _ in range(min(DB_BATCH_ROWS, info["saved"] - info["uploaded"])):
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    raise ValueError(f"Incomplete CSV row in {info['path']}")
+                timestamp, *fields = next(csv.reader([line.decode("utf-8")]))
+                channels = "{" + ",".join(fields) + "}"
+                rows.append((timestamp, channels))
+            return rows, stream.tell()
+
+    def upload(self):
+        from psycopg2 import sql
+        from psycopg2.extras import execute_values
+
+        connection = committed = last_error = None
+        try:
+            while time.monotonic() < self.shutdown_at:
+                self.wake.clear()
+                if committed is None:
+                    # Scan for pending rows after reading the shutdown flag.
+                    stopping = self.finished.is_set()
+                    with self.lock:
+                        pending = next(((day, dict(info)) for day, info in self.days.items()
+                                        if info["saved"] > info["uploaded"]), None)
+                    if pending is None:
+                        if stopping:
+                            break
+                        self.wake.wait()
+                        continue
+                try:
+                    if committed is None:
+                        day, info = pending
+                        rows, offset = self.read_batch(info)
+                        if connection is None:
+                            connection = self.driver.connect(**self.connection_options)
+                            with connection.cursor() as cursor:
+                                cursor.execute("SELECT parse_ident(%s)", (self.table,))
+                                parts, = cursor.fetchone()
+                            table = sql.Identifier(*parts).as_string(connection).replace("%", "%%")
+                            insert = f"INSERT INTO {table} (time, channels) VALUES %s"
+                        with connection.cursor() as cursor:
+                            execute_values(cursor, insert, rows, page_size=DB_BATCH_ROWS)
+                        connection.commit()
+                        committed = (day, info["path"], info["uploaded"] + len(rows), offset, len(rows))
+
+                    # Keep the committed batch in memory until its bookmark is saved.
+                    day, path, uploaded, offset, count = committed
+                    self.save_bookmark(path, uploaded)
+                    with self.lock:
+                        self.days[day].update(uploaded=uploaded, offset=offset)
+                    committed = None
+                    if count > 1 or last_error:
+                        logging.info("Uploaded %s rows from %s. Bookmark is now %s.", count, path.name, uploaded)
+                    last_error = None
+                except (self.driver.Error, OSError, ValueError, csv.Error) as error:
+                    if isinstance(error, self.driver.Error):
+                        if connection is not None:
+                            connection.close()
+                            connection = None
+                        source = "Database upload"
+                    else:
+                        source = "CSV upload progress"
+                    if source != last_error:
+                        logging.warning("%s pending (%s). Retrying in %s seconds.", source, error, DB_RETRY_SECONDS)
+                    last_error = source
+                    if self.finished.wait(DB_RETRY_SECONDS):
+                        if committed is None:
+                            break
+                        time.sleep(.1)
+        finally:
+            if connection is not None:
+                connection.close()
+            if committed is not None:
+                logging.warning("A database commit succeeded and its CSV bookmark still needs saving.")
+
+    def close(self):
+        try:
+            if self.file is not None:
+                self.file.close()
+        finally:
+            self.shutdown_at = time.monotonic() + DB_SHUTDOWN_SECONDS
+            self.finished.set()
+            self.wake.set()
+            self.worker.join(DB_SHUTDOWN_SECONDS)
+        with self.lock:
+            pending = sum(info["saved"] - info["uploaded"] for info in self.days.values())
+        if pending:
+            logging.info("%s rows are still pending in this session's CSV files.", pending)
+
+
 def parse_bme280_line(line):
     match = BME_PATTERN.match(line)
     if not match:
@@ -98,15 +243,13 @@ def main():
     table_name = args.table
     com_port = args.com
 
-    db_cloud = init_db()
-    csv_handle = setup_csv()
-
     try:
         bme_reader = ArduinoBME280Reader(com_port)
     except Exception:
         logging.error("Failed to initialize Arduino reader. Exiting.")
         sys.exit(1)
 
+    csv_log = CsvLogger(table_name)
     try:
         while True:
             line = bme_reader.read_line()
@@ -117,28 +260,15 @@ def main():
             parsed = parse_bme280_line(line)
 
             if parsed:
-                temp, pressure, humidity, altitude = parsed
                 timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-                # Write to CSV
-                csv_handle.writer.writerow([timestamp, temp, pressure, humidity, altitude])
-                csv_handle.file.flush()
-
-                # Log to DB
-                data_array = np.array([temp, pressure, humidity, altitude])
-                success_cloud = db_cloud.log(table=table_name, channels=data_array)
-                if not success_cloud:
-                    logging.warning(f"Failed to log data to table '{table_name}'.")
-                    db_cloud = reconnect_db()
+                csv_log.append(timestamp, parsed)
 
             time.sleep(1)
 
     except KeyboardInterrupt:
         logging.info("Keyboard interrupt received. Stopping data acquisition.")
     finally:
-        csv_handle.file.close()
-        if db_cloud:
-            db_cloud.close()
+        csv_log.close()
         logging.info("Resources cleaned up and program terminated.")
 
 if __name__ == "__main__":
