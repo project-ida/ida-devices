@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-"""Read MCC134 thermocouples and save daily CSVs in the working directory.
+"""Read MCC134 thermocouples and save daily CSVs under ~/digilent/mcc134/DAQ.
 
 Use --table to select the PostgreSQL table. Saved rows upload in the background.
 """
@@ -45,6 +45,7 @@ ERASE_TO_END_OF_LINE = '\x1b[0K'
 TEMPERATURE_CHANNELS = [0, 1, 2, 3]
 DELAY_BETWEEN_READS = 1  # Seconds
 
+DATA_DIR = Path.home() / "digilent" / "mcc134" / "DAQ"
 DB_RETRY_SECONDS = 5
 DB_BATCH_ROWS = 1000
 DB_SHUTDOWN_SECONDS = 5
@@ -235,7 +236,7 @@ def main():
     table_name = args.table  # Assign the passed table name
 
     fields = ["Timestamp"] + [f"TC_Ch{i} (°C)" for i in TEMPERATURE_CHANNELS]
-    csv_log = CsvLogger(table_name, fields, prefix="thermocouple_")
+    csv_log = CsvLogger(table_name, fields, directory=DATA_DIR, prefix="thermocouple_")
 
     try:
         # Get an instance of the selected MCC 134 device

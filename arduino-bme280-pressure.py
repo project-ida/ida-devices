@@ -14,6 +14,7 @@ import re
 BME_PATTERN = re.compile(
     r"^temperature:(-?\d+\.\d+)\*C\s+pressure:(\d+\.\d+)hPa\s+humidity:(\d+\.\d+)%\s+altitude:(-?\d+\.\d+)m$"
 )
+DATA_DIR = Path.home() / "arduino" / "bme280" / "DAQ"
 CSV_HEADER = ("Timestamp", "Temperature (°C)", "Pressure (hPa)", "Humidity (%)", "Altitude (m)")
 DB_RETRY_SECONDS = 5
 DB_BATCH_ROWS = 1000
@@ -70,6 +71,7 @@ class CsvLogger:
             keepalives=1, keepalives_idle=5, keepalives_interval=2, keepalives_count=2,
         )
         self.table = table
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.stem = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}"
         self.file = self.writer = self.day = None
         self.days = {}
@@ -94,7 +96,7 @@ class CsvLogger:
         if self.file is not None:
             self.file.close()
         self.file = self.writer = self.day = None
-        path = Path(f"{self.stem}_{day}_bme280_data.csv")
+        path = DATA_DIR / f"{self.stem}_{day}_bme280_data.csv"
         new_file = day not in self.days
         stream = path.open("x" if new_file else "a", newline="", encoding="utf-8")
         writer = csv.writer(stream)

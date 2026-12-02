@@ -29,7 +29,7 @@ logging.basicConfig(
 
 TEMPERATURE_CHANNELS = [0, 1, 2, 3, 4, 5]
 
-DATA_DIR = os.path.expanduser("~/data")
+DATA_DIR = Path.home() / "digilent" / "usbtemp" / "DAQ"
 
 DB_RETRY_SECONDS = 5
 DB_BATCH_ROWS = 1000

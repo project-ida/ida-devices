@@ -32,6 +32,7 @@ logging.basicConfig(
     ]
 )
 
+DATA_DIR = Path.home() / "digilent" / "usb231" / "DAQ"
 DB_RETRY_SECONDS = 5
 DB_BATCH_ROWS = 1000
 DB_SHUTDOWN_SECONDS = 5
@@ -304,7 +305,7 @@ def main():
     fields = (["Timestamp"] + [f"Voltage_Ch{i}" for i in channels]
               + [f"Current_Ch{i} (mA)" for i in channels]
               + [f"Pressure_Ch{i} (bar)" for i in channels])
-    csv_log = CsvLogger(table_name, fields)
+    csv_log = CsvLogger(table_name, fields, directory=DATA_DIR)
 
     try:
         daq_dev_info = DaqDeviceInfo(board_num)
