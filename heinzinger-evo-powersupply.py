@@ -64,7 +64,8 @@ Each raw TTree (voltage or current) has its own string `time`
 branch (`voltage` in V, `current` in signed mA). `time` is the PC request time,
 not an instrument ADC timestamp. Each quantity retains its separate request
 time, including microseconds. Only successful replies enter the trees.
-Errors, service notifications and connection-time settings go into the log.
+The terminal shows connection-time settings. run.log records warnings, errors
+and recovery messages.
 Raw values and one-second averages are rounded to four decimal places. CSV and
 terminal values show exactly four places; ROOT/PostgreSQL numeric floats do not
 retain trailing zeros. Daily CSV filenames follow the computer's local date.
@@ -580,7 +581,8 @@ class DatabaseWorker:
             remaining = self.session.stats["averages_saved"] - self.session.stats["averages_uploaded"]
         self.pending_average = None
         if count > 1:
-            self.session.log.info("Database catch-up: uploaded %s queued one-second rows; %s still pending", count, remaining)
+            self.session.log.info("Database catch-up: uploaded %s queued one-second rows; %s still pending",
+                                  count, remaining, extra={"recovery": True})
         return True
 
     def register_root(self):
@@ -631,13 +633,14 @@ class DatabaseWorker:
                     self.upload_averages()
                     self.register_root()
                     if local_update_pending:
-                        self.session.log.info("Local upload progress update completed; processing pending work")
+                        self.session.log.info("Local upload progress update completed; processing pending work",
+                                              extra={"recovery": True})
                         local_update_pending = False
                     if offline_since is not None:
                         elapsed = time.monotonic() - offline_since
                         remaining = self.session.snapshot()["averages_pending"]
                         self.session.log.info("Database connection restored after %.1fs of retries; %s one-second rows pending",
-                                              elapsed, remaining)
+                                              elapsed, remaining, extra={"recovery": True})
                         offline_since = None
                     stalled_since = None
                     self.upload_alerted = False
@@ -741,7 +744,9 @@ class Session:
         self.log.propagate = False
         formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
         formatter.converter = time.localtime
-        for handler in (logging.FileHandler(self.folder / "run.log", encoding="utf-8"), logging.StreamHandler()):
+        file_handler = logging.FileHandler(self.folder / "run.log", encoding="utf-8")
+        file_handler.addFilter(lambda record: record.levelno >= logging.WARNING or getattr(record, "recovery", False))
+        for handler in (file_handler, logging.StreamHandler()):
             handler.setFormatter(formatter)
             self.log.addHandler(handler)
         self.created_us = time.time_ns() // 1000
@@ -841,7 +846,7 @@ class Session:
         if not online and previous is not False:
             self.log.warning("Internet check failed; database-only Telegram alerts deferred. Recording and retries continue.")
         elif online and previous is False:
-            self.log.info("Internet check passed again; recording and database retries continue")
+            self.log.info("Internet check passed again; recording and database retries continue", extra={"recovery": True})
 
     def monitor(self):
         """Keep heartbeat/probes separate from acquisition, saving and DB retries."""
@@ -868,7 +873,7 @@ class Session:
                     if not heartbeat_ok and not heartbeat_failed:
                         self.log.warning("EVO heartbeat failed; it will retry in the background")
                     elif heartbeat_ok and heartbeat_failed:
-                        self.log.info("EVO heartbeat sending resumed")
+                        self.log.info("EVO heartbeat sending resumed", extra={"recovery": True})
                     heartbeat_failed = not heartbeat_ok
                 online = heartbeat_ok or internet_available()
             except Exception as error:
@@ -975,7 +980,7 @@ class Session:
                             for reading in device.measurements():
                                 self.publish(reading)
                                 if retries:
-                                    self.log.info("EVO measurement replies resumed")
+                                    self.log.info("EVO measurement replies resumed", extra={"recovery": True})
                                 retries = 0
                                 self.set_status(state="recording")
                 except InterruptedError:
