@@ -1,5 +1,7 @@
 # Acquisition upgrade backlog
 
+When upgrading a script in this backlog, call `record_launch()` after parsing its command-line arguments. The shared recorder appends the local timestamp and command to `launch-commands.log` in the repository directory. [Launch recorder](libs/launch_history.py#L36)
+
 ## CSV loggers with working directory output
 
 These six scripts flush each measurement to a CSV in the working directory and then call PostgreSQL from the acquisition loop. Slow database calls and reconnects can delay sampling. If the database write fails, the row stays in the CSV for backfill.
