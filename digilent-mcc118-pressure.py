@@ -26,6 +26,8 @@ sys.path.append(parent_dir)
 sys.path.append(os.path.expanduser("~/daqhats/examples/python/mcc134"))
 from daqhats_utils import select_hat_device, chan_list_to_mask
 
+from libs.launch_history import record_launch
+
 READ_ALL_AVAILABLE = -1
 
 # Setup logging
@@ -238,6 +240,7 @@ def main():
     parser.add_argument('--pressure-highest', type=float, required=True, help="Pressure corresponding to 20 mA (e.g., 7 bar).")
     parser.add_argument('--voltage', type=float, required=True, help="Voltage range for the pressure calculation (e.g., 5 or 10 V); used when --resistor is 0.")
     args = parser.parse_args()
+    record_launch()
 
     table_name = args.table
     resistor_value = args.resistor

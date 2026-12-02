@@ -11,6 +11,8 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 import re
 
+from libs.launch_history import record_launch
+
 BME_PATTERN = re.compile(
     r"^temperature:(-?\d+\.\d+)\*C\s+pressure:(\d+\.\d+)hPa\s+humidity:(\d+\.\d+)%\s+altitude:(-?\d+\.\d+)m$"
 )
@@ -254,6 +256,7 @@ def main():
     parser.add_argument('--table', required=True, help="Name of the database table to log data to.")
     parser.add_argument('--com', required=True, help="Serial port for the Arduino (e.g., /dev/ttyUSB0).")
     args = parser.parse_args()
+    record_launch()
 
     table_name = args.table
     com_port = args.com

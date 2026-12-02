@@ -21,6 +21,8 @@ from mcculw.enums import ScanOptions, FunctionType, Status
 from mcculw.device_info import DaqDeviceInfo
 from ctypes import cast, POINTER, c_double
 
+from libs.launch_history import record_launch
+
 # Setup logging
 file_handler = logging.FileHandler("daq_log.log")
 file_handler.setLevel(logging.ERROR)
@@ -290,6 +292,7 @@ def main():
     parser.add_argument('--pressure-lowest', type=float, required=True, help="Pressure corresponding to 4 mA (e.g., 0 bar).")
     parser.add_argument('--pressure-highest', type=float, required=True, help="Pressure corresponding to 20 mA (e.g., 7 bar).")
     args = parser.parse_args()
+    record_launch()
 
     table_name = args.table
     resistor_value = args.resistor

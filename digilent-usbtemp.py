@@ -12,6 +12,8 @@ import csv
 import sys
 import os
 
+from libs.launch_history import record_launch
+
 # Add the parent directory (../) to the Python path
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.append(parent_dir)
@@ -260,6 +262,7 @@ def main():
     parser = argparse.ArgumentParser(description="USB-TEMP DAQ Logging Script")
     parser.add_argument('--table', required=True, help="Name of the database table to log data to.")
     args = parser.parse_args()
+    record_launch()
 
     table_name = args.table  # Assign the passed table name
 

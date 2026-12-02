@@ -15,6 +15,8 @@ from threading import Event, Lock, Thread
 
 from asyncua import Client
 
+from libs.launch_history import record_launch
+
 HOST = "192.168.1.100"
 PORT = 4840
 URL = f"opc.tcp://{HOST}:{PORT}"
@@ -336,6 +338,7 @@ def main():
     args = parse_args()
     if TIMESTAMP_MODE not in {"local", "source"}:
         raise ValueError("TIMESTAMP_MODE must be 'local' or 'source'")
+    record_launch()
 
     try:
         asyncio.run(monitor_pressure(args.table))

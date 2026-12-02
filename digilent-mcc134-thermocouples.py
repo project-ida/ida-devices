@@ -28,6 +28,8 @@ sys.path.append(parent_dir)
 sys.path.append(os.path.expanduser("~/daqhats/examples/python/mcc134"))
 from daqhats_utils import select_hat_device
 
+from libs.launch_history import record_launch
+
 # Logging Setup
 file_handler = logging.FileHandler("mcc134_log.log")
 file_handler.setLevel(logging.ERROR)
@@ -243,6 +245,7 @@ def main():
     parser = argparse.ArgumentParser(description="MCC 134 Thermocouple DAQ Logging Script")
     parser.add_argument('--table', required=True, help="Name of the database table to log data to.")
     args = parser.parse_args()
+    record_launch()
     table_name = args.table  # Assign the passed table name
 
     fields = ["Timestamp"] + [f"TC_Ch{i} (°C)" for i in TEMPERATURE_CHANNELS]
