@@ -7,6 +7,7 @@ from uldaq import TempScale, DaqDeviceInfo, get_daq_device_inventory, InterfaceT
 from pathlib import Path
 from threading import Event, Lock, Thread
 from datetime import datetime
+from itertools import count
 import csv
 import sys
 import os
@@ -39,7 +40,7 @@ DB_SHUTDOWN_SECONDS = 5
 class CsvLogger:
     """Save daily CSVs and upload this session's rows with one bookmark per file."""
 
-    def __init__(self, table, header, directory=".", prefix=""):
+    def __init__(self, table, header, directory="."):
         import psycopg2
         import psql_credentials as creds
 
@@ -54,7 +55,6 @@ class CsvLogger:
         self.header = header
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.stem = prefix + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.file = self.writer = self.day = None
         self.days = {}
         self.lock = Lock()
@@ -78,13 +78,23 @@ class CsvLogger:
         if self.file is not None:
             self.file.close()
         self.file = self.writer = self.day = None
-        path = self.directory / f"{self.stem}_{day}.csv"
-        if day in self.days:
-            stream = path.open("a", newline="", encoding="utf-8")
-            writer = csv.writer(stream)
+        new_file = day not in self.days
+        if new_file:
+            for number in count(1):
+                stem = day if number == 1 else f"{day}_{number}"
+                path = self.directory / f"{stem}.csv"
+                if any(path.with_suffix(suffix).exists() for suffix in (".bookmark", ".bookmark.tmp")):
+                    continue
+                try:
+                    stream = path.open("x", newline="", encoding="utf-8")
+                except FileExistsError:
+                    continue
+                break
         else:
-            stream = path.open("x", newline="", encoding="utf-8")
-            writer = csv.writer(stream)
+            path = self.days[day]["path"]
+            stream = path.open("a", newline="", encoding="utf-8")
+        writer = csv.writer(stream)
+        if new_file:
             try:
                 writer.writerow(self.header)
                 stream.flush()
@@ -259,7 +269,7 @@ def main():
 
     csv_log = None
     try:
-        csv_log = CsvLogger(table_name, ["time", "channels"], DATA_DIR, prefix=f"{table_name}_from")
+        csv_log = CsvLogger(table_name, ["time", "channels"], DATA_DIR)
         while True:
             try:
                 # Read temperature data

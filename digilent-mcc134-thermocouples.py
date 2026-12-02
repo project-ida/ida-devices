@@ -17,6 +17,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 import time
 from datetime import datetime
+from itertools import count
 from daqhats import mcc134, HatIDs, HatError, TcTypes
 
 # Add the parent directory (../) to the Python path
@@ -54,7 +55,7 @@ DB_SHUTDOWN_SECONDS = 5
 class CsvLogger:
     """Save daily CSVs and upload this session's rows with one bookmark per file."""
 
-    def __init__(self, table, header, directory=".", prefix=""):
+    def __init__(self, table, header, directory="."):
         import psycopg2
         import psql_credentials as creds
 
@@ -69,7 +70,6 @@ class CsvLogger:
         self.header = header
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.stem = prefix + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.file = self.writer = self.day = None
         self.days = {}
         self.lock = Lock()
@@ -93,13 +93,23 @@ class CsvLogger:
         if self.file is not None:
             self.file.close()
         self.file = self.writer = self.day = None
-        path = self.directory / f"{self.stem}_{day}.csv"
-        if day in self.days:
-            stream = path.open("a", newline="", encoding="utf-8")
-            writer = csv.writer(stream)
+        new_file = day not in self.days
+        if new_file:
+            for number in count(1):
+                stem = day if number == 1 else f"{day}_{number}"
+                path = self.directory / f"{stem}.csv"
+                if any(path.with_suffix(suffix).exists() for suffix in (".bookmark", ".bookmark.tmp")):
+                    continue
+                try:
+                    stream = path.open("x", newline="", encoding="utf-8")
+                except FileExistsError:
+                    continue
+                break
         else:
-            stream = path.open("x", newline="", encoding="utf-8")
-            writer = csv.writer(stream)
+            path = self.days[day]["path"]
+            stream = path.open("a", newline="", encoding="utf-8")
+        writer = csv.writer(stream)
+        if new_file:
             try:
                 writer.writerow(self.header)
                 stream.flush()
@@ -236,7 +246,7 @@ def main():
     table_name = args.table  # Assign the passed table name
 
     fields = ["Timestamp"] + [f"TC_Ch{i} (°C)" for i in TEMPERATURE_CHANNELS]
-    csv_log = CsvLogger(table_name, fields, directory=DATA_DIR, prefix="thermocouple_")
+    csv_log = CsvLogger(table_name, fields, directory=DATA_DIR)
 
     try:
         # Get an instance of the selected MCC 134 device

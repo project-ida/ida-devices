@@ -6,9 +6,9 @@ import csv
 import sys
 import os
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 from threading import Event, Lock, Thread
-from uuid import uuid4
 import re
 
 BME_PATTERN = re.compile(
@@ -72,7 +72,6 @@ class CsvLogger:
         )
         self.table = table
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.stem = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}"
         self.file = self.writer = self.day = None
         self.days = {}
         self.lock = Lock()
@@ -96,9 +95,21 @@ class CsvLogger:
         if self.file is not None:
             self.file.close()
         self.file = self.writer = self.day = None
-        path = DATA_DIR / f"{self.stem}_{day}_bme280_data.csv"
         new_file = day not in self.days
-        stream = path.open("x" if new_file else "a", newline="", encoding="utf-8")
+        if new_file:
+            for number in count(1):
+                stem = day if number == 1 else f"{day}_{number}"
+                path = DATA_DIR / f"{stem}.csv"
+                if any(path.with_suffix(suffix).exists() for suffix in (".bookmark", ".bookmark.tmp")):
+                    continue
+                try:
+                    stream = path.open("x", newline="", encoding="utf-8")
+                except FileExistsError:
+                    continue
+                break
+        else:
+            path = self.days[day]["path"]
+            stream = path.open("a", newline="", encoding="utf-8")
         writer = csv.writer(stream)
         if new_file:
             try:
