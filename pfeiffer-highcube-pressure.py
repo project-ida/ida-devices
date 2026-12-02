@@ -21,9 +21,9 @@ URL = f"opc.tcp://{HOST}:{PORT}"
 PRESSURE_NODE_ID = "ns=1;s=G3_740_Pressure"
 TABLE_NAME = "hicube_pressure"
 
-POLL_INTERVAL = 10.0
+POLL_INTERVAL = 3.0
 CONNECT_TIMEOUT = 30.0
-WATCHDOG_INTERVAL = 60.0
+WATCHDOG_INTERVAL = 20.0
 RETRY_DELAY = 10.0
 
 DATA_DIR = Path.home() / "pfeiffer" / "highcube" / "DAQ"
