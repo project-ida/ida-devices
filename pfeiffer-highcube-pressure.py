@@ -36,11 +36,13 @@ DB_SHUTDOWN_SECONDS = 5
 #   "source" -> OPC UA SourceTimestamp (falls back to ServerTimestamp/local)
 TIMESTAMP_MODE = "local"
 
+file_handler = logging.FileHandler("hicube-neo-pressure.log")
+file_handler.setLevel(logging.ERROR)
 logging.basicConfig(
     level=logging.INFO,
     format="%(message)s",
     handlers=[
-        logging.FileHandler("hicube-neo-pressure.log"),
+        file_handler,
         logging.StreamHandler(),
     ],
 )
@@ -190,8 +192,8 @@ class CsvLogger:
                     else:
                         source = "CSV upload progress"
                     if source != last_error:
-                        logging.warning("%s %s pending (%s). Retrying in %s seconds.",
-                                        format_timestamp(None), source, error, DB_RETRY_SECONDS)
+                        logging.error("%s %s pending (%s). Retrying in %s seconds.",
+                                      format_timestamp(None), source, error, DB_RETRY_SECONDS)
                     last_error = source
                     if self.finished.wait(DB_RETRY_SECONDS):
                         if committed is None:
@@ -201,8 +203,8 @@ class CsvLogger:
             if connection is not None:
                 connection.close()
             if committed is not None:
-                logging.warning("%s A database commit succeeded and its CSV bookmark still needs saving.",
-                                format_timestamp(None))
+                logging.error("%s A database commit succeeded and its CSV bookmark still needs saving.",
+                              format_timestamp(None))
 
     def close(self):
         try:
@@ -295,7 +297,7 @@ async def monitor_pressure(table_name):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logging.warning(f"{format_timestamp(None)} reconnecting after error: {exc!r}")
+                logging.error(f"{format_timestamp(None)} reconnecting after error: {exc!r}")
                 await asyncio.sleep(RETRY_DELAY)
             finally:
                 if client is not None:

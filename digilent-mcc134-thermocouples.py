@@ -28,11 +28,13 @@ sys.path.append(os.path.expanduser("~/daqhats/examples/python/mcc134"))
 from daqhats_utils import select_hat_device
 
 # Logging Setup
+file_handler = logging.FileHandler("mcc134_log.log")
+file_handler.setLevel(logging.ERROR)
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s',
     handlers=[
-        logging.FileHandler("mcc134_log.log"),
+        file_handler,
         logging.StreamHandler()
     ]
 )
@@ -194,8 +196,8 @@ class CsvLogger:
                     else:
                         source = "CSV upload progress"
                     if source != last_error:
-                        logging.warning("%s pending: %s. Keeping rows on disk and retrying in %ss.",
-                                        source, error, DB_RETRY_SECONDS)
+                        logging.error("%s pending: %s. Keeping rows on disk and retrying in %ss.",
+                                      source, error, DB_RETRY_SECONDS)
                     last_error = source
                     if self.finished.wait(DB_RETRY_SECONDS):
                         if committed is None:
@@ -205,7 +207,7 @@ class CsvLogger:
             if connection is not None:
                 connection.close()
             if committed is not None:
-                logging.warning("A database commit succeeded and its CSV bookmark still needs saving.")
+                logging.error("A database commit succeeded and its CSV bookmark still needs saving.")
 
     def close(self):
         self.shutdown_at = time.monotonic() + DB_SHUTDOWN_SECONDS
