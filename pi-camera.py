@@ -2,9 +2,15 @@
 """Capture a timelapse on a Raspberry Pi, with optional resized copies.
 
 Run from the repository directory on a Pi with a connected camera.
+On Raspberry Pi OS with APT-installed camera packages, use the system Python.
 Pass the destination folder with --out. The script creates it if needed.
 
-    python pi-camera.py --out "$HOME/photos" --second-width 720
+    /usr/bin/python3 -E -s pi-camera.py --out "$HOME/photos" --second-width 720
+
+If another launch fails with "numpy.dtype size changed", try the command
+above. The error indicates a mismatch between NumPy and a compiled camera
+dependency. The -E and -s flags ignore Python environment variables and
+per-user packages, respectively.
 
 Full-size JPEGs go in the destination folder. With --second-width 720,
 resized copies go in its 720/ subfolder by default.
@@ -17,7 +23,7 @@ in the repository directory.
 Picamera2 and libcamera handle capture. Pillow resizes the optional copies.
 Check the imports using the same Python you use to run the script.
 
-    python -c 'import picamera2, libcamera; from PIL import Image'
+    /usr/bin/python3 -E -s -c 'import picamera2, libcamera; from PIL import Image'
 
 The repository installer includes these dependencies on Raspberry Pi OS.
 Run it from the repository directory.
