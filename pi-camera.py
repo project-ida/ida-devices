@@ -4,12 +4,15 @@
 Run from the repository directory on a Pi with a connected camera.
 Pass the destination folder with --out. The script creates it if needed.
 
-    python pi-camera.py --out "$HOME/timelapse" --second-width 720
+    python pi-camera.py --out "$HOME/photos" --second-width 720
 
 Full-size JPEGs go in the destination folder. With --second-width 720,
 resized copies go in its 720/ subfolder by default.
 The default wait after each shot is 60 seconds. Press Ctrl+C to stop.
 Use --max-photos 1 for a single-shot test and --help to see all options.
+
+Each capture run appends its timestamp and command to launch-commands.log
+in the repository directory.
 
 Picamera2 and libcamera handle capture. Pillow resizes the optional copies.
 Check the imports using the same Python you use to run the script.
@@ -28,6 +31,8 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+from libs.launch_history import record_launch
 
 
 EXTENSIONS = {"jpeg": ".jpg", "png": ".png", "dng": ".dng"}
@@ -232,6 +237,7 @@ def main():
             parser.error("--second-subdir must resolve to a subfolder inside --out")
 
     try:
+        record_launch()
         run(args, out_dir, second_dir)
     except KeyboardInterrupt:
         print("\nCapture stopped.")
