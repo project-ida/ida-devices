@@ -8,6 +8,8 @@ import pandas as pd
 from watchdog.observers import Observer
 from watchdog.events import PatternMatchingEventHandler
 
+from libs.launch_history import record_launch
+
 # Add the parent directory (../) to the Python path
 import sys
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -116,6 +118,7 @@ def main():
     parser.add_argument('--table', required=True, help="Name of the database table to log data to.")
     parser.add_argument('--folder', required=True, help="Folder path to watch for .mca files.")
     args = parser.parse_args()
+    record_launch()
 
     table_name = args.table
     watch_path = args.folder

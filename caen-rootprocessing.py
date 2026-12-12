@@ -14,6 +14,7 @@ from psycopg2.extras import execute_values
 from libs.telegram_notifier import send_telegram_alert
 from libs.network import internet_available, reset_wifi
 from libs.heartbeat import send_heartbeat
+from libs.launch_history import record_launch
 
 def _configure_stdio():
     for stream in (sys.stdout, sys.stderr):
@@ -335,6 +336,7 @@ class ModifiedFileHandler(FileSystemEventHandler):
 
 def main():
     args = _parse_args()
+    record_launch()
 
     if args.data_folder:
         data_folder = args.data_folder.strip()

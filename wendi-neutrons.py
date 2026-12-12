@@ -9,6 +9,8 @@ import time
 from collections import namedtuple
 from datetime import datetime
 
+from libs.launch_history import record_launch
+
 # Add the parent directory (../) to the Python path
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.append(parent_dir)
@@ -123,6 +125,7 @@ def main():
     parser.add_argument('--table', required=True, help="Name of the database table to log data to.")
     parser.add_argument('--com', required=True, help="Serial port for the detector (e.g., /dev/ttyUSB0).")
     args = parser.parse_args()
+    record_launch()
 
     table_name = args.table
     com_port = args.com

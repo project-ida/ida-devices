@@ -129,6 +129,7 @@ import uproot
 from libs.evo_device import (
     CHANNELS, DEFAULT_PORT, DEFAULT_SERIAL, EvoDevice, InstrumentLease, Reading, RunFolderLease,
 )
+from libs.launch_history import record_launch
 
 
 # Acquisition/storage settings; device defaults are imported from libs/evo_device.
@@ -1226,6 +1227,7 @@ def confirm_resume(folder):
 
 def main(argv=None):
     args = parse_args(argv)
+    record_launch()
     computer = os.getenv("COMPUTER_NAME", "").strip()
     if not args.demo and not computer:
         raise SystemExit("Set COMPUTER_NAME before a real run, as for the existing ROOT scripts.")

@@ -8,6 +8,8 @@ from watchdog.events import PatternMatchingEventHandler
 from dateutil import parser
 from datetime import datetime, timedelta
 
+from libs.launch_history import record_launch
+
 # Add the parent directory (../) to the Python path
 import sys
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -133,5 +135,6 @@ if __name__ == "__main__":
     parser.add_argument('--table', required=True, help="Database table name for logging data")
     parser.add_argument('--folder', required=True, help="Folder path to watch for .spe files")
     args = parser.parse_args()
+    record_launch()
 
     start_observer(args.folder, args.table)

@@ -10,6 +10,7 @@ import os
 from serial import SerialException
 from collections import namedtuple
 from libs.ut61e import UT61E
+from libs.launch_history import record_launch
 
 # Add the parent directory (../) to the Python path
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -88,6 +89,7 @@ def main():
     parser.add_argument('--table', required=True, help="Database table name for logging data")
     parser.add_argument('--port', required=True, help="Serial COM port for the multimeter (e.g., COM5)")
     args = parser.parse_args()
+    record_launch()
 
     # Initialize database connection
     db_cloud = init_db()

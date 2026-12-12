@@ -59,6 +59,8 @@ from datetime import datetime
 import numpy as np
 import serial
 
+from libs.launch_history import record_launch
+
 
 # ---------------------------------------------------------------------------
 # Instrument settings
@@ -471,6 +473,7 @@ def main():
     )
 
     args = parser.parse_args()
+    record_launch()
 
     csv_handle = None
     db_cloud = None

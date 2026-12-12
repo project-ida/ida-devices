@@ -11,6 +11,7 @@ import os
 import threading
 from collections import namedtuple
 from libs.koradserial import KoradSerial
+from libs.launch_history import record_launch
 
 # Add the parent directory (../) to the Python path
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -139,6 +140,7 @@ def main():
     parser.add_argument("--uset", type=float, help="Set voltage limit (optional)")
     parser.add_argument("--iset", type=float, help="Set current limit (optional)")
     args = parser.parse_args()
+    record_launch()
 
     # Initialize database and device
     db_cloud = init_db()

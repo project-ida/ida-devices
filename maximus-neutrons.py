@@ -11,6 +11,8 @@ from datetime import datetime, timedelta
 from watchdog.observers import Observer
 from watchdog.events import PatternMatchingEventHandler
 
+from libs.launch_history import record_launch
+
 # Add the parent directory (../) to the Python path so ida_db & creds resolve as before
 import sys
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -298,4 +300,5 @@ if __name__ == "__main__":
         ]
     )
 
+    record_launch()
     start_observer(args.folder, args.table_prefix)
